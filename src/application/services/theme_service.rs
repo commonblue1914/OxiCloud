@@ -330,6 +330,8 @@ mod tests {
             force_password_change: false,
             sessions_valid_from: None,
             revoked_session_ids: [].into(),
+            tenant_id: crate::domain::entities::tenant::DEFAULT_TENANT_ID,
+            membership_active: true,
         })
     }
     fn catalogue() -> ThemeCatalogue {

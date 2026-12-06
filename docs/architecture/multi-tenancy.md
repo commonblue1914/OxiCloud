@@ -1,0 +1,155 @@
+# Multi-Tenancy
+
+> Status: **M1, experimental.** Off by default. Single-tenant installs see
+> no behaviour change; every existing row belongs to the default tenant.
+> Design history and the rejected alternatives: `docs/plan/multi-tenant-m0-inventory.md` § 6.
+
+One OxiCloud server can serve several **tenants** — separate organisations
+with their own users, files, shares and jobs — on one database and one
+storage directory. A tenant is chosen by the request's **hostname**. Nothing
+of one tenant is visible to another through any door the server keeps
+open in this mode.
+
+## Switching it on
+
+| Variable | Meaning |
+|---|---|
+| `OXICLOUD_MULTI_TENANT=true` | Multi-tenant mode. Strictly parsed: anything other than `true/1/yes/on` or `false/0/no/off/""` refuses to boot. |
+| `OXICLOUD_DB_MIGRATION_CONNECTION_STRING` | The **owning** role. Migrations run as it, and it grants the runtime role DML at every boot. |
+| `OXICLOUD_DB_CONNECTION_STRING` | The **runtime** role. Must own no tenant-scoped table, must not be superuser, must not have `BYPASSRLS`. |
+| `OXICLOUD_DEFAULT_TENANT_HOSTNAMES` | Hostnames of the default (platform) tenant, registered at boot. |
+
+Boot refuses multi-tenant mode unless all of these hold (`db.rs::verify_multi_tenant_database`):
+PostgreSQL 15+, a runtime role that row-level security binds, an empty
+tenant setting that reads as "no tenant", and storage that is **local and
+unencrypted** (`di.rs`). The refusals are loud on purpose: a deployment that
+could not keep tenants apart must not start in a mode that promises it.
+
+## The one rule: a task runs for exactly one tenant, or for none
+
+`common::tenant_context` holds the tenant of the current tokio task
+(`task_local`). Everything else derives from it:
+
+- `scope(t, fut)` runs `fut` for tenant `t`. `current()` answers it.
+- **No fallback in multi-tenant mode.** Outside a scope `current()` is
+  `None`, and `None` reaches nothing: no rows, no blob namespace, no token
+  minting. Single-tenant mode answers the default tenant everywhere.
+- `tenant_context::spawn` carries the tenant into a new task. A plain
+  `tokio::spawn` drops it — and then fails **closed** (sees nothing), never
+  open. Request-path spawns use `tenant_context::spawn`.
+- `platform_scope(fut)` is for system sweeps that are pure SQL over rows
+  that already exist (folder etag flush, session last-seen, liveness
+  gauges, search janitor). It sees every tenant's rows but has no tenant:
+  it cannot reach a blob or mint a token.
+
+## Requests: hostname → tenant
+
+`interfaces/middleware/tenant.rs`, installed in `main.rs` only in this mode.
+
+- `Host` → `auth.tenant_hostnames` (cached 15 s, negative answers too).
+  Unknown host → **421**. Suspended tenant → **403**.
+- The handler **and the response body** run inside the tenant's scope
+  (`TenantScopedBody`), because a streamed download polls after the
+  handler returns.
+- **Deny by default:** only an allowlist of `/api` areas is served
+  (auth, files, folders, uploads, drives, trash, recent, favorites, grants,
+  users, config, status, i18n, plus GET-only group and contact search).
+  Everything else answers 404 with audit `tenancy.surface_blocked`.
+  `/api/setup`, `/api/admin/*` (except users and sessions) and
+  `/api/platform/*` are the default tenant's only.
+- Features that are not tenant-isolated yet are **forced off** in config
+  (`AppConfig::apply_multi_tenant_feature_limits`): search, music, photos,
+  places, faces, video thumbnails, external mounts, WebDAV, CalDAV,
+  CardDAV, calendars, NextCloud, message bus, markdown collaboration, WOPI.
+  Basic (app-password) auth and the share-ring cookie are refused.
+
+## Credentials
+
+- An access token carries `tid` (omitted for the default tenant, so
+  existing tokens stay valid). `JwtService::validate_token` rejects a
+  token whose tenant is not the request's — one check that covers every
+  door that validates a token (Bearer, cookie, refresh). Audit:
+  `tenancy.cross_tenant_rejected`, reason `token_of_other_tenant`.
+- Minting outside a tenant scope is refused in multi-tenant mode.
+- Live per-request user flags (`get_user_flags`) answer NotFound for a
+  user of another tenant, and revoke a token whose user's **membership**
+  (`auth.tenant_memberships.state`) is no longer active. Login and refresh
+  check membership too.
+
+## Database
+
+Migration `20261206000000_tenants.sql`.
+
+- `auth.tenants`, `auth.tenant_hostnames`, `auth.tenant_memberships`.
+  The default tenant is `00000000-0000-4000-8000-000000000001`.
+- Every tenant-owned table gets `tenant_id NOT NULL`, defaulting to
+  `auth.current_tenant_id()` for new rows. Uniqueness that was global
+  (usernames, blob hashes, manifests, one active run per job…) is now per
+  tenant. Foreign keys between tenant-owned tables are **composite**
+  `(id, tenant_id)`, so a reference across tenants is a constraint
+  violation (23503), not a policy question. `storage.role_grants`, whose
+  parties are polymorphic, has a trigger that raises the same error.
+- **Row-level security**, policy `tenant_isolation`:
+  `tenant_id = auth.current_tenant_id() OR auth.in_platform_scope()`, for
+  both reads and writes. `ENABLE`, not `FORCE`: the owning role must see
+  every tenant so a data migration never silently processes one.
+- `auth.current_tenant_id()` reads the connection setting
+  `oxicloud.tenant_id`: unset → default tenant (single-tenant installs),
+  `''` → NULL (no tenant: matches nothing), `'*'` → NULL but
+  `in_platform_scope()` is true.
+- **Every pool checkout rewrites the setting** from the acquiring task
+  (`db.rs`, `before_acquire`), including to "none". A pooled connection
+  therefore never carries the previous task's tenant. Cost: one round
+  trip per checkout, multi-tenant mode only.
+
+## Storage
+
+`TenantRoutedBlobBackend` wraps the configured backend:
+
+- default tenant → the existing backend, existing paths (no byte copy on
+  upgrade);
+- any other tenant → `<storage>/.tenants/<tenant-id>/.blobs/…`, created on
+  first use;
+- no tenant → error and audit `tenancy.blob_access_without_tenant`.
+
+Routing happens **when the future is polled**, not when the method is
+called, so a future built before entering a scope still lands in the
+right namespace. Identical content uploaded by two tenants is two blobs;
+deleting one leaves the other.
+
+## Background jobs
+
+The scheduler runs every registered job **once per active tenant**, each
+under that tenant's scope (`scheduler::engine::run_per_tenant`); suspended
+tenants are skipped, and a failure in any tenant fails the run.
+`jobs.recoverable_runs`, `jobs.run_findings` and
+`storage.pending_actions` are tenant-scoped, so cleanup in one tenant
+(trash purge → blob GC → `backend_reclaim` unlink) never sees another's
+rows or files.
+
+## Tenant administration
+
+`/api/platform/tenants` (default tenant, Owner role, admin scope):
+list, create (tenant + hostnames + first owner, atomically from the
+caller's view: if owner creation fails the tenant is left suspended and
+the error says so), suspend, activate. The default tenant cannot be
+suspended. Tenant admins manage their own users and sessions through the
+existing `/api/admin/users` and `/api/admin/sessions`.
+
+## Known limits (M1)
+
+- Local, unencrypted storage only. Backend migration and storage admin
+  tools are not tenant-aware and stay default-tenant only.
+- Granting to the "all internal users" group fails outside the default
+  tenant (the group row is the default tenant's).
+- A hostname or tenant state change takes up to 15 s to reach other
+  server processes (host cache TTL).
+- Everything in the forced-off feature list above.
+
+## Tests
+
+| What | Where |
+|---|---|
+| Two tenants end to end: upload, list, share, download, cross-tenant refusals, disabled surfaces, cleanup isolation, revocation of each credential type, suspended membership | `tests/multitenant/run.sh` (Hurl + DB/disk checks) |
+| Runtime role + one-connection pool: missing/stale context sees nothing, foreign writes refused, cross-tenant FK rejected | `tests/multi_tenant_db_isolation.rs` (`--features integration_tests`) |
+| Context rules, routing, hostname parsing, allowlist | unit tests in `tenant_context.rs`, `tenant_routed_blob_backend.rs`, `tenant_ports.rs`, `middleware/tenant.rs` |

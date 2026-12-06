@@ -387,7 +387,7 @@ mod integration_tests {
                 r#"
                 INSERT INTO storage.blobs (hash, size, ref_count, content_type)
                 VALUES ($1, $2, 1, 'application/octet-stream')
-                ON CONFLICT (hash) DO NOTHING
+                ON CONFLICT (tenant_id, hash) DO NOTHING
                 "#,
             )
             .bind(&fake_hash)
@@ -667,7 +667,7 @@ mod integration_tests {
             r#"
             INSERT INTO jobs.recoverable_runs (id, job_name, status, started_at, last_progress_at)
             VALUES ($1, 'drives_consistency', 'Running', NOW(), NOW())
-            ON CONFLICT (job_name) WHERE status IN ('Running', 'Paused', 'CancelRequested') DO NOTHING
+            ON CONFLICT (tenant_id, job_name) WHERE status IN ('Running', 'Paused', 'CancelRequested') DO NOTHING
             "#,
         )
         .bind(seeded_run_id)

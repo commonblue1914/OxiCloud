@@ -39,7 +39,7 @@ echo "[init-schema] seeding ci-admin row (idempotent)"
 psql -v ON_ERROR_STOP=1 -c "
     INSERT INTO auth.users (username, email, password_hash, role)
     VALUES ('ci-admin', 'ci-admin@example.test', 'placeholder-not-validated', 'admin')
-    ON CONFLICT (username) DO NOTHING;
+    ON CONFLICT (tenant_id, username) DO NOTHING;
 " >/dev/null
 
 # The OxiCloud server normally provisions a default Personal drive +

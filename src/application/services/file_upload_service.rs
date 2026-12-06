@@ -563,7 +563,7 @@ impl FileUploadService {
         // simply skipped; the sweep reconciles regardless.
         if let (Some(owner), Some(folder)) = (owner, folder) {
             let service_clone = Arc::clone(storage_service);
-            tokio::spawn(
+            crate::common::tenant_context::spawn(
                 async move {
                     if let Err(e) = service_clone
                         .add_user_storage_usage_delta_if_personal(owner, folder, delta)
@@ -584,7 +584,7 @@ impl FileUploadService {
         // user-side drift.
         if let Some(folder) = folder {
             let service_clone = Arc::clone(storage_service);
-            tokio::spawn(
+            crate::common::tenant_context::spawn(
                 async move {
                     if let Err(e) = service_clone
                         .add_drive_storage_usage_delta_by_folder(folder, delta)

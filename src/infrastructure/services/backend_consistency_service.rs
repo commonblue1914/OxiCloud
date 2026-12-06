@@ -903,7 +903,7 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
                                     "INSERT INTO storage.pending_actions
                                          (hash, action, object, size_bytes, entry_name)
                                      VALUES ($1, 'deletion', 'blob', $2, $3)
-                                     ON CONFLICT (hash, action) DO NOTHING",
+                                     ON CONFLICT (tenant_id, hash, action) DO NOTHING",
                                 )
                                 .bind(&b.hash)
                                 // 0, because the enumeration does not carry sizes

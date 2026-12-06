@@ -31,6 +31,7 @@ pub mod resource_access_hook;
 pub mod scope_ports;
 pub mod share_ports;
 pub mod storage_ports;
+pub mod tenant_ports;
 pub mod thumbnail_ports;
 pub mod transcode_ports;
 pub mod trash_ports;

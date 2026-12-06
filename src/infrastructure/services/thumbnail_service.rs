@@ -1355,7 +1355,7 @@ impl ThumbnailService {
         blob_hash: String,
         original_path: PathBuf,
     ) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             tracing::info!("🖼️ Background thumbnail generation starting: {}", file_id);
 
             // ── Fast path: blob-hash thumbnails already exist on disk ────
@@ -1466,7 +1466,7 @@ impl ThumbnailService {
         blob_hash: String,
         dedup: Arc<BlobHandler>,
     ) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             tracing::info!("🖼️ Background thumbnail generation starting: {}", file_id);
 
             // Guard: if the blob was deleted before this task ran, cleanup_if_orphaned
@@ -1607,7 +1607,7 @@ impl ThumbnailService {
         video_frame: Arc<dyn VideoFramePort>,
         max_bytes: u64,
     ) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             // Blob deleted before this task ran → nothing to do.
             if !dedup.blob_exists(&blob_hash).await {
                 return;
@@ -1888,7 +1888,7 @@ impl crate::application::ports::file_lifecycle::FileLifecycleHook for ThumbnailR
         let file_id = file_id.to_string();
         let blob_hash = blob_hash.to_string();
         let dedup = self.dedup.clone();
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             if let Err(e) = thumbnail.delete_thumbnails(&file_id).await {
                 tracing::warn!(
                     "Failed to invalidate thumbnail cache for {}: {}",
@@ -1903,7 +1903,7 @@ impl crate::application::ports::file_lifecycle::FileLifecycleHook for ThumbnailR
     fn on_file_deleted(&self, file_id: &str) {
         let thumbnail = self.thumbnail.clone();
         let file_id = file_id.to_string();
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             if let Err(e) = thumbnail.delete_thumbnails(&file_id).await {
                 tracing::warn!("Failed to delete thumbnails for file {}: {}", file_id, e);
             }
@@ -1926,7 +1926,7 @@ impl crate::application::ports::blob_lifecycle::BlobLifecycleHook for ThumbnailS
         // delete_blob_thumbnails only needs thumbnails_root — capture it to avoid Arc cycle.
         let root = self.thumbnails_root.clone();
         let blob_hash = blob_hash.to_string();
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             for size in ThumbnailSize::all() {
                 // Delete both the primary WebP and any lazy JPEG fallback.
                 for format in [ThumbnailFormat::Webp, ThumbnailFormat::Jpeg] {

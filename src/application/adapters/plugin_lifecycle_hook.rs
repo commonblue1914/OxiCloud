@@ -45,7 +45,7 @@ impl PluginLifecycleHook {
         let retrieval = self.retrieval.clone();
         let file_id = file_id.to_string();
 
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             let dto = match retrieval.get_file(&file_id).await {
                 Ok(dto) => dto,
                 Err(e) => {

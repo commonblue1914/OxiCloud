@@ -1511,6 +1511,27 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
     const BODY_LIMIT: usize = 1024 * 1024 * 1024; // 1 GB
     app = app.layer(DefaultBodyLimit::max(BODY_LIMIT));
 
+    // ── Multi-tenant binding ─────────────────────────────────────────────
+    // Outermost application layer, so it runs before any session, cookie
+    // or credential is read: hostname → tenant, the multi-tenant surface
+    // allowlist, and the tenant scope every database connection inherits.
+    // Compression and security headers still wrap it, so its refusals carry
+    // the same headers as any other response. Single-tenant servers do not
+    // install it at all. See `interfaces::middleware::tenant`.
+    if oxicloud::common::tenant_context::is_multi_tenant() {
+        tracing::info!(
+            target: "audit",
+            event = "tenancy.multi_tenant_enabled",
+            "multi-tenant mode: requests are bound to a tenant by hostname",
+        );
+        app = app.layer(axum::middleware::from_fn_with_state(
+            oxicloud::interfaces::middleware::tenant::TenantLayerState {
+                directory: app_state.tenant_directory.clone(),
+            },
+            oxicloud::interfaces::middleware::tenant::tenant_layer,
+        ));
+    }
+
     // ── HTTP compression (gzip + Brotli) ─────────────────────────────────
     // Negotiates the best encoding via Accept-Encoding. Policy: compress
     // everything by default so no shrinkable response is ever missed (text,
@@ -1733,7 +1754,7 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         if let Some(tracker) = last_seen_tracker {
-            match tracker.flush_now().await {
+            match oxicloud::common::tenant_context::platform_scope(tracker.flush_now()).await {
                 Ok(n) => tracing::info!(
                     target: "oxicloud::sessions",
                     flushed = n,

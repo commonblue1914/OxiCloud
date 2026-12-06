@@ -1432,6 +1432,13 @@ pub struct DatabaseConfig {
     /// signal to raise `max_connections` or hunt slow queries). `0` disables
     /// it. Default: 30. Env: `OXICLOUD_DB_POOL_MONITOR_INTERVAL_SECS`.
     pub pool_monitor_interval_secs: u64,
+    /// Connection string the migrations run under, when it differs from the
+    /// runtime one. Required in multi-tenant mode: the runtime role must not
+    /// own the tables it is filtered on (row-level security does not bind an
+    /// owner), so a second, owning role applies the schema. After the
+    /// migrations it grants the runtime role what it needs.
+    /// Env: `OXICLOUD_DB_MIGRATION_CONNECTION_STRING`.
+    pub migration_connection_string: Option<String>,
 }
 
 impl Default for DatabaseConfig {
@@ -1448,6 +1455,7 @@ impl Default for DatabaseConfig {
             maintenance_min_connections: 1,
             statement_timeout_secs: 30,
             pool_monitor_interval_secs: 30,
+            migration_connection_string: None,
         }
     }
 }
@@ -3934,6 +3942,30 @@ pub struct AppConfig {
     pub plugins: PluginConfig,
     /// Face-recognition (People) model configuration
     pub faces: FacesConfig,
+    /// Multi-tenant mode. See [`TenancyConfig`].
+    pub tenancy: TenancyConfig,
+}
+
+/// Multi-tenant mode — `docs/architecture/multi-tenancy.md`.
+///
+/// Off (the default): the server runs exactly as a single-tenant install.
+/// Every request and every database connection belongs to the default
+/// tenant, and no hostname registration is needed.
+///
+/// On: the request's tenant comes from its registered hostname, every
+/// credential must belong to that tenant, the database role must be bound
+/// by row-level security, and every surface not yet proven tenant-safe is
+/// refused server-side.
+#[derive(Debug, Clone, Default)]
+pub struct TenancyConfig {
+    /// `OXICLOUD_MULTI_TENANT`.
+    pub multi_tenant: bool,
+    /// `OXICLOUD_DEFAULT_TENANT_HOSTNAMES` — comma-separated hostnames
+    /// registered for the default (platform) tenant at boot. In
+    /// multi-tenant mode a request is served only on a registered hostname,
+    /// so without one the instance answers nothing; other tenants get
+    /// theirs through `POST /api/platform/tenants`.
+    pub default_hostnames: Vec<String>,
 }
 
 /// Server-side i18n knobs.
@@ -4068,6 +4100,7 @@ impl Default for AppConfig {
             search_cache: SearchCacheConfig::default(),
             plugins: PluginConfig::default(),
             faces: FacesConfig::default(),
+            tenancy: TenancyConfig::default(),
             metrics_listen: None,
             startup_jobs: parse_startup_jobs(DEFAULT_STARTUP_JOBS),
             scheduled_jobs: parse_scheduled_jobs(DEFAULT_SCHEDULED_JOBS),
@@ -4317,6 +4350,30 @@ impl AppConfig {
                 // the default string in the error message, naming the
                 // misconfiguration clearly.
             }
+        }
+
+        if let Ok(v) = env::var("OXICLOUD_DB_MIGRATION_CONNECTION_STRING")
+            && !v.trim().is_empty()
+        {
+            config.database.migration_connection_string = Some(v);
+        }
+
+        // Strict on purpose: a typo must not quietly leave an operator who
+        // asked for tenant isolation on a single-tenant server.
+        if let Ok(v) = env::var("OXICLOUD_MULTI_TENANT") {
+            config.tenancy.multi_tenant = match v.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => true,
+                "false" | "0" | "no" | "off" | "" => false,
+                other => panic!("OXICLOUD_MULTI_TENANT must be true or false, got `{other}`"),
+            };
+        }
+        if let Ok(v) = env::var("OXICLOUD_DEFAULT_TENANT_HOSTNAMES") {
+            config.tenancy.default_hostnames = v
+                .split(',')
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+                .collect();
         }
 
         if let Ok(max_connections) =
@@ -5733,7 +5790,56 @@ impl AppConfig {
         config.features.enable_nextcloud = nc_on;
         config.nextcloud.enabled = nc_on;
 
+        config.apply_multi_tenant_feature_limits();
         config
+    }
+
+    /// Multi-tenant mode switches off every feature that runs background
+    /// work or keeps an index not yet tenant-aware (search indexer, media
+    /// and face workers, collaborative editing, the message bus, external
+    /// mounts, WOPI and the sync protocols). The HTTP surface is gated
+    /// separately, deny-by-default, by `interfaces::middleware::tenant`;
+    /// this keeps their WORKERS from running against no tenant. Each one
+    /// forced off is logged, so an operator who set it sees why it is off.
+    /// See `docs/architecture/multi-tenancy.md`.
+    pub fn apply_multi_tenant_feature_limits(&mut self) {
+        if !self.tenancy.multi_tenant {
+            return;
+        }
+        let f = &mut self.features;
+        let mut forced: Vec<&'static str> = Vec::new();
+        macro_rules! off {
+            ($flag:expr, $name:literal) => {
+                if $flag {
+                    $flag = false;
+                    forced.push($name);
+                }
+            };
+        }
+        off!(f.enable_search, "search");
+        off!(f.enable_music, "music");
+        off!(f.enable_photos, "photos");
+        off!(f.enable_places, "places");
+        off!(f.enable_faces, "faces");
+        off!(f.enable_video_thumbnails, "video_thumbnails");
+        off!(f.enable_external_mounts, "external_mounts");
+        off!(f.enable_webdav, "webdav");
+        off!(f.enable_caldav, "caldav");
+        off!(f.enable_carddav, "carddav");
+        off!(f.enable_calendars, "calendars");
+        off!(f.enable_nextcloud, "nextcloud");
+        off!(f.enable_message_bus, "message_bus");
+        off!(f.enable_markdown_collab, "markdown_collab");
+        off!(self.wopi.enabled, "wopi");
+        self.nextcloud.enabled = false;
+        if !forced.is_empty() {
+            tracing::warn!(
+                target: "audit",
+                event = "tenancy.features_disabled",
+                features = ?forced,
+                "multi-tenant mode: these features are not tenant-isolated yet and are off",
+            );
+        }
     }
 
     pub fn with_features(mut self, features: FeaturesConfig) -> Self {

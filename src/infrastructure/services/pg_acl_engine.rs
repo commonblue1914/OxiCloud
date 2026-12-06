@@ -930,6 +930,24 @@ impl PgAclEngine {
         }
         counters.sql_queries.fetch_add(1, Ordering::Relaxed);
 
+        // Multi-tenant mode: no batching and no caching of a miss. The
+        // batch is process-wide, so a leader running in tenant A would
+        // answer a parked follower from tenant B under A's row-level
+        // security (B's file invisible → "no parent"); and a miss cached by
+        // file id alone, computed by a caller of another tenant probing an
+        // id it cannot see, would then deny the owning tenant's own
+        // cascade grants until the entry expired. A found parent is the
+        // same in every scope that can see the row, so that is still
+        // cached.
+        if crate::common::tenant_context::is_multi_tenant() {
+            self.parent_queries.fetch_add(1, Ordering::Relaxed);
+            let parent = Self::query_parent_point(&self.pool, file_id).await?;
+            if parent.is_some() {
+                self.file_parent_cache.insert(file_id, parent).await;
+            }
+            return Ok(parent);
+        }
+
         enum Elect {
             Lead,
             Park(oneshot::Receiver<Result<Option<Uuid>, Arc<DomainError>>>),
@@ -1374,12 +1392,21 @@ impl PgAclEngine {
         // the caller — a missing drive returns NotFound at the resource-resolve
         // step upstream; here we just make sure the cache doesn't panic-loop
         // if the read happens post-drive-delete.
+        //
+        // Multi-tenant mode never caches the miss: the cache is keyed by
+        // drive id alone, and "missing" may only mean "another tenant's
+        // drive". A caller of tenant B probing A's drive id would otherwise
+        // cache the all-false default over A's real policies, so A's
+        // read-only drive would accept writes until the entry expired.
+        let found = row.is_some();
         let policies = row
             .map(|(v,)| DrivePolicies::from_value(&v))
             .unwrap_or_default();
-        self.drive_policies_cache
-            .insert(drive_id, policies.clone())
-            .await;
+        if found || !crate::common::tenant_context::is_multi_tenant() {
+            self.drive_policies_cache
+                .insert(drive_id, policies.clone())
+                .await;
+        }
         Ok(policies)
     }
 
@@ -3003,7 +3030,28 @@ impl AuthorizationEngine for PgAclEngine {
         .bind(expires_at)
         .fetch_one(self.pool.as_ref())
         .await
-        .map_err(|e| DomainError::internal_error("PgAcl", format!("set_role: {e}")))?;
+        .map_err(|e| {
+            // `trg_role_grants_tenant` (23503): the subject or the resource
+            // is not in the caller's tenant — from inside the tenant it
+            // does not exist, and the caller hears exactly that.
+            if let sqlx::Error::Database(db) = &e
+                && db.code().is_some_and(|c| c == "23503")
+            {
+                tracing::info!(
+                    target: "audit",
+                    event = "authz.denied",
+                    reason = "grant_party_not_in_tenant",
+                    subject_type = subject.type_str(),
+                    subject_id = %subject.id(),
+                    resource_type = resource.type_str(),
+                    resource_id = %resource.id(),
+                    granted_by = %granted_by,
+                    "👮🏻‍♂️ grant refused: subject or resource is not in the caller's tenant",
+                );
+                return DomainError::not_found("Grant subject", subject.id().to_string());
+            }
+            DomainError::internal_error("PgAcl", format!("set_role: {e}"))
+        })?;
 
         // Membership write on a drive — drop every cached
         // `(subject, drive_id)` entry pointing at this drive so the next

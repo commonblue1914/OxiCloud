@@ -93,7 +93,10 @@ impl LastSeenTracker {
             seen: DashMap::new(),
             pool,
         });
-        tokio::spawn(this.clone().flush_loop());
+        // Platform sweep: one flush updates sessions of every tenant.
+        tokio::spawn(crate::common::tenant_context::platform_scope(
+            this.clone().flush_loop(),
+        ));
         this
     }
 

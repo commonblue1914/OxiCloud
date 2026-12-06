@@ -103,7 +103,7 @@ impl FileMetadataRepository {
             INSERT INTO storage.content_metadata
                 (source_hash, created_at, latitude, longitude, camera_make, camera_model, orientation, width, height)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            ON CONFLICT (source_hash) DO UPDATE SET
+            ON CONFLICT (tenant_id, source_hash) DO UPDATE SET
                 created_at   = EXCLUDED.created_at,
                 latitude     = EXCLUDED.latitude,
                 longitude    = EXCLUDED.longitude,

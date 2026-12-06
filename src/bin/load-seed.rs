@@ -475,7 +475,7 @@ async fn insert_shared_blob(pool: &PgPool) -> Result<String, sqlx::Error> {
     sqlx::query(
         "INSERT INTO storage.blobs (hash, size, ref_count, content_type)
          VALUES ($1, 0, 0, 'application/octet-stream')
-         ON CONFLICT (hash) DO NOTHING",
+         ON CONFLICT (tenant_id, hash) DO NOTHING",
     )
     .bind(SHARED_BLOB_HASH)
     .execute(pool)

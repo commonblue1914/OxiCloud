@@ -83,7 +83,7 @@ impl ResourceAccessHook for RecentRecordingHook {
 
         let recent = Arc::clone(&self.recent);
         let (caller_id, file_id) = key;
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             // Fast path: skip the trait's `authz.require(Read, …)`
             // (upstream `_with_perms` service already gated). The
             // extra SQL round-trip pushes the upsert past the client's

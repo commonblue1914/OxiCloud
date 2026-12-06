@@ -290,7 +290,7 @@ log "chunk rows removed=$removed_chunks kept=$kept_chunks"
 size=$(stat -f%z "$FIXTURE" 2>/dev/null || stat -c%s "$FIXTURE")
 sql "INSERT INTO storage.blobs (hash, size, ref_count, content_type)
      VALUES ('$H', $size, 1, 'application/octet-stream')
-     ON CONFLICT (hash) DO UPDATE SET ref_count = 1, size = $size;" >/dev/null
+     ON CONFLICT (tenant_id, hash) DO UPDATE SET ref_count = 1, size = $size;" >/dev/null
 
 # ── 5. The job must SEE it — same predicate it pages through ─────────────
 legacy_count=$(sql "SELECT COUNT(*) FROM storage.blobs b

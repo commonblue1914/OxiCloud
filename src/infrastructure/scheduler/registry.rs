@@ -115,6 +115,13 @@ pub struct JobRegistry {
     backend_write_gate: std::sync::OnceLock<
         Arc<crate::application::services::backend_write_gate::BackendWriteGate>,
     >,
+
+    /// Multi-tenant mode: the tenants a run is repeated for. Each job run
+    /// executes once per active tenant, inside that tenant's scope, so it
+    /// sees (and can clean up) only that tenant's rows and blobs. Unset in
+    /// single-tenant mode, where a run is exactly one run.
+    tenant_directory:
+        std::sync::OnceLock<Arc<dyn crate::application::ports::tenant_ports::TenantDirectoryPort>>,
 }
 
 impl JobRegistry {
@@ -124,7 +131,22 @@ impl JobRegistry {
             message_bus: std::sync::OnceLock::new(),
             finding_notifier: Arc::new(std::sync::OnceLock::new()),
             backend_write_gate: std::sync::OnceLock::new(),
+            tenant_directory: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Wire the tenant directory (multi-tenant mode only). Idempotent.
+    pub fn set_tenant_directory(
+        &self,
+        directory: Arc<dyn crate::application::ports::tenant_ports::TenantDirectoryPort>,
+    ) {
+        let _ = self.tenant_directory.set(directory);
+    }
+
+    pub(super) fn tenant_directory_snapshot(
+        &self,
+    ) -> Option<Arc<dyn crate::application::ports::tenant_ports::TenantDirectoryPort>> {
+        self.tenant_directory.get().cloned()
     }
 
     /// Install the backend write-lock gate the dispatch prologue
@@ -500,7 +522,8 @@ impl JobRegistry {
         // on `backend_reclaim` while a migration is in progress sees
         // the same `deferred` outcome instead of racing the walk.
         let gate = self.backend_write_gate_snapshot();
-        Some(super::engine::dispatch(name, entry, args, bus, gate).await)
+        let tenants = self.tenant_directory_snapshot();
+        Some(super::engine::dispatch(name, entry, args, bus, gate, tenants).await)
     }
 
     /// Wire the message bus. Called once from DI after both the

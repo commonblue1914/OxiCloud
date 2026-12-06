@@ -1064,7 +1064,7 @@ impl PgJobStoreProvider {
                     INSERT INTO jobs.recoverable_runs
                         (id, job_name, status, started_at, last_progress_at)
                     VALUES ($1, $2, 'Running', $3, $3)
-                    ON CONFLICT (job_name)
+                    ON CONFLICT (tenant_id, job_name)
                         WHERE status IN ('Running', 'Paused', 'CancelRequested')
                         DO NOTHING
                     "#,

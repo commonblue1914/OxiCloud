@@ -15020,6 +15020,241 @@
         }
       }
     },
+    "/api/platform/tenants": {
+      "get": {
+        "tags": [
+          "platform"
+        ],
+        "description": "Requires the SERVER OWNER — stricter than admin. An administrator is refused.",
+        "operationId": "list_tenants",
+        "responses": {
+          "200": {
+            "description": "Every tenant with its hostnames",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TenantDto"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not the platform tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "owner",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      },
+      "post": {
+        "tags": [
+          "platform"
+        ],
+        "description": "Requires the SERVER OWNER — stricter than admin. An administrator is refused.",
+        "operationId": "create_tenant",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateTenantDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Tenant and its owner created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateTenantResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid slug, hostname, or owner details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not the platform tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Slug or hostname already registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "owner",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
+    "/api/platform/tenants/{id}/activate": {
+      "post": {
+        "tags": [
+          "platform"
+        ],
+        "description": "Requires the SERVER OWNER — stricter than admin. An administrator is refused.",
+        "operationId": "activate_tenant",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Tenant UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant active again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such tenant, or not the platform tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "owner",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
+    "/api/platform/tenants/{id}/suspend": {
+      "post": {
+        "tags": [
+          "platform"
+        ],
+        "description": "Requires the SERVER OWNER — stricter than admin. An administrator is refused.",
+        "operationId": "suspend_tenant",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Tenant UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant suspended; its hostnames answer 403",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The default tenant cannot be suspended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such tenant, or not the platform tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "owner",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
     "/api/playlists": {
       "get": {
         "tags": [
@@ -19924,6 +20159,58 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "CreateTenantDto": {
+        "type": "object",
+        "description": "Create a tenant and its first owner.",
+        "required": [
+          "slug",
+          "display_name",
+          "hostnames",
+          "owner_username",
+          "owner_email",
+          "owner_password"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "owner_email": {
+            "type": "string"
+          },
+          "owner_password": {
+            "type": "string",
+            "description": "Initial password of the tenant's owner."
+          },
+          "owner_username": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateTenantResponseDto": {
+        "type": "object",
+        "required": [
+          "tenant",
+          "owner"
+        ],
+        "properties": {
+          "owner": {
+            "$ref": "#/components/schemas/PublicUserDto"
+          },
+          "tenant": {
+            "$ref": "#/components/schemas/TenantDto"
           }
         }
       },
@@ -26454,6 +26741,39 @@
           "token"
         ]
       },
+      "TenantDto": {
+        "type": "object",
+        "description": "A tenant as the platform operator sees it.",
+        "required": [
+          "id",
+          "slug",
+          "display_name",
+          "state",
+          "hostnames"
+        ],
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "hostnames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Hostnames that route to this tenant, lowercase, without port."
+          },
+          "id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`active` or `suspended`."
+          }
+        }
+      },
       "ThemeDiagnosticDto": {
         "type": "object",
         "required": [
@@ -27419,6 +27739,10 @@
     {
       "name": "search",
       "description": "Search endpoints"
+    },
+    {
+      "name": "platform",
+      "description": "Tenant management for the platform operator (multi-tenant deployments)"
     },
     {
       "name": "shares",

@@ -89,7 +89,7 @@ impl FaceIndexingService {
         let analyzer = self.analyzer.clone();
         let dedup = self.dedup.clone();
         let semaphore = self.index_semaphore.clone();
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             // Queue behind the concurrency budget BEFORE touching the
             // blob — excess tasks wait holding only this tiny future,
             // not a decoded image.

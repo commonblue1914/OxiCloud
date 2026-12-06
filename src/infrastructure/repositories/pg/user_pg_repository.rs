@@ -152,6 +152,14 @@ impl UserPgRepository {
                    u.active,
                    u.force_password_change_at_next_login,
                    u.sessions_valid_from,
+                   u.tenant_id,
+                   COALESCE(
+                       (SELECT m.state = 'active'
+                          FROM auth.tenant_memberships m
+                         WHERE m.tenant_id = u.tenant_id
+                           AND m.user_id = u.id),
+                       false
+                   ) AS membership_active,
                    COALESCE(
                        ARRAY(
                            SELECT s.id
@@ -181,6 +189,8 @@ impl UserPgRepository {
             force_password_change: row.get("force_password_change_at_next_login"),
             sessions_valid_from: row.get("sessions_valid_from"),
             revoked_session_ids: row.get::<Vec<Uuid>, _>("revoked_session_ids").into(),
+            tenant_id: crate::domain::entities::tenant::TenantId(row.get("tenant_id")),
+            membership_active: row.get("membership_active"),
         })
     }
 

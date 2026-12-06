@@ -99,7 +99,7 @@ impl FileLifecycleHook for CollabEvictLifecycleHook {
         // service never awaits hook completion"). `evict_sessions_for_file`
         // is async — spawn onto the runtime.
         let collab = self.collab.clone();
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             collab.evict_sessions_for_file(uuid, "external_write").await;
         });
     }

@@ -106,7 +106,7 @@ impl UserLifecycleService {
     /// spawn outlives the caller's borrow.
     pub fn dispatch_logout(&self, user: User, reason: LogoutReason) {
         let hooks = self.hooks.clone();
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             for h in &hooks {
                 if let Err(e) = h.on_user_logout(&user, reason).await {
                     tracing::error!(

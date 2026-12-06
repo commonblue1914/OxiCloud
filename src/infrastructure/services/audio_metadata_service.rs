@@ -33,7 +33,7 @@ impl AudioMetadataService {
     }
 
     pub fn spawn_extraction_background(service: Arc<Self>, source_hash: String) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             tracing::info!("🎵 Extracting audio metadata for content: {}", source_hash);
             if let Err(e) = service.extract_and_save(&source_hash).await {
                 tracing::warn!("Failed to extract audio metadata: {}", e);
@@ -50,7 +50,7 @@ impl AudioMetadataService {
     /// re-parse anyway just guarantees stale columns cannot linger if the
     /// new parse yields fewer fields than the old one.
     pub fn spawn_extraction_with_delete_background(service: Arc<Self>, source_hash: String) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             tracing::info!("🎵 Updating audio metadata for content: {}", source_hash);
             let _ = service.delete_metadata_for_content(&source_hash).await;
             if let Err(e) = service.extract_and_save(&source_hash).await {
@@ -166,7 +166,7 @@ impl AudioMetadataService {
                 (source_hash, title, artist, album, album_artist, genre, track_number, disc_number,
                  year, duration_secs, format)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-            ON CONFLICT (source_hash) DO UPDATE SET
+            ON CONFLICT (tenant_id, source_hash) DO UPDATE SET
                 title = EXCLUDED.title,
                 artist = EXCLUDED.artist,
                 album = EXCLUDED.album,

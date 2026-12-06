@@ -1597,7 +1597,7 @@ mod integration_tests {
         // miss path.
         sqlx::query(
             "INSERT INTO storage.blobs (hash, size, ref_count)
-             VALUES ($1, $2, 3) ON CONFLICT (hash) DO NOTHING",
+             VALUES ($1, $2, 3) ON CONFLICT (tenant_id, hash) DO NOTHING",
         )
         .bind(&hash)
         .bind(png.len() as i64)
@@ -1616,7 +1616,7 @@ mod integration_tests {
             "INSERT INTO auth.users (id, username, email, password_hash, role,
                                      storage_quota_bytes, storage_used_bytes)
              VALUES ($1, $2, $3, 'x', 'user', 0, 0)
-             ON CONFLICT (username) DO UPDATE SET email = EXCLUDED.email
+             ON CONFLICT (tenant_id, username) DO UPDATE SET email = EXCLUDED.email
              RETURNING id",
         )
         .bind(Uuid::new_v4())
@@ -1716,7 +1716,7 @@ mod integration_tests {
 
         sqlx::query(
             "INSERT INTO storage.blobs (hash, size, ref_count)
-             VALUES ($1, $2, 3) ON CONFLICT (hash) DO NOTHING",
+             VALUES ($1, $2, 3) ON CONFLICT (tenant_id, hash) DO NOTHING",
         )
         .bind(&hash)
         .bind(text.len() as i64)
@@ -1781,7 +1781,7 @@ mod integration_tests {
             "INSERT INTO storage.chunk_manifests
                  (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count, ref_count)
              VALUES ($1, '{}', '{}', 0, 0, 1)
-             ON CONFLICT (file_hash) DO NOTHING",
+             ON CONFLICT (tenant_id, file_hash) DO NOTHING",
         )
         .bind(&hash)
         .execute(pool)

@@ -111,7 +111,16 @@ async fn run(registry: Arc<JobRegistry>) {
         // continued here on the strength of a consent given once, weeks
         // ago, by someone who has since stopped looking.
         let gate = registry.backend_write_gate_snapshot();
-        let _ = dispatch(&name, entry, &scheduled_args.unattended(), bus, gate).await;
+        let tenants = registry.tenant_directory_snapshot();
+        let _ = dispatch(
+            &name,
+            entry,
+            &scheduled_args.unattended(),
+            bus,
+            gate,
+            tenants,
+        )
+        .await;
     }
 }
 
@@ -140,6 +149,9 @@ pub(super) async fn dispatch(
     bus: Option<std::sync::Arc<dyn crate::application::ports::message_bus_ports::MessageBus>>,
     backend_write_gate: Option<
         std::sync::Arc<crate::application::services::backend_write_gate::BackendWriteGate>,
+    >,
+    tenants: Option<
+        std::sync::Arc<dyn crate::application::ports::tenant_ports::TenantDirectoryPort>,
     >,
 ) -> JobOutcome {
     // Try to acquire the single-permit gate. `try_acquire` is
@@ -270,7 +282,14 @@ pub(super) async fn dispatch(
     // otherwise read a `default: true` parameter as false on every
     // scheduled run. See `JobRunArgs::normalized_for`.
     let args_owned = args.normalized_for(handler.parameters());
-    let join = tokio::spawn(async move { handler.run(&args_owned).await });
+    let join = tokio::spawn(async move {
+        match tenants {
+            Some(dir) if crate::common::tenant_context::is_multi_tenant() => {
+                run_per_tenant(handler, args_owned, dir).await
+            }
+            _ => handler.run(&args_owned).await,
+        }
+    });
 
     let (outcome, cause) = match entry.timeout {
         Some(dur) => match tokio::time::timeout(dur, join).await {
@@ -358,6 +377,59 @@ fn advance_next_run(entry: &JobEntry) {
 /// Convert the `Result<JobOutcome, JoinError>` returned by the spawned
 /// handler into `(JobOutcome, Option<ErrCause>)`. `cause` is `None`
 /// on Ok, `Some(_)` on Err.
+/// Multi-tenant mode: run the handler once per active tenant, each inside
+/// that tenant's scope, so its queries, blob calls and run cursor are that
+/// tenant's alone (`jobs.recoverable_runs` is tenant-scoped). Suspended
+/// tenants are skipped — their data is frozen, not abandoned.
+///
+/// Every tenant is attempted even after one fails, and the outcome is an
+/// error naming each tenant that failed: a run that skipped a tenant's work
+/// must never report success.
+async fn run_per_tenant(
+    handler: Arc<dyn super::handler::JobHandler>,
+    args: JobRunArgs,
+    directory: Arc<dyn crate::application::ports::tenant_ports::TenantDirectoryPort>,
+) -> JobOutcome {
+    use crate::domain::entities::tenant::TenantState;
+    let tenants = match directory.list().await {
+        Ok(t) => t,
+        Err(e) => return JobOutcome::err(format!("could not list tenants: {e}")),
+    };
+    let mut total = 0u64;
+    let mut per_tenant = serde_json::Map::new();
+    let mut failed = Vec::new();
+    for record in tenants {
+        let tenant = record.tenant;
+        if tenant.state != TenantState::Active {
+            per_tenant.insert(
+                tenant.id.to_string(),
+                serde_json::json!({ "skipped": "suspended" }),
+            );
+            continue;
+        }
+        let outcome = crate::common::tenant_context::scope(tenant.id, handler.run(&args)).await;
+        match &outcome {
+            JobOutcome::Ok { count, .. } => total += count,
+            JobOutcome::Err { message } => {
+                failed.push(format!("{} ({}): {message}", tenant.slug, tenant.id))
+            }
+        }
+        per_tenant.insert(
+            tenant.id.to_string(),
+            serde_json::to_value(&outcome).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if failed.is_empty() {
+        JobOutcome::ok_with(total, serde_json::json!({ "per_tenant": per_tenant }))
+    } else {
+        JobOutcome::err(format!(
+            "failed for {} tenant(s): {}",
+            failed.len(),
+            failed.join("; ")
+        ))
+    }
+}
+
 fn translate_join(
     res: Result<JobOutcome, tokio::task::JoinError>,
 ) -> (JobOutcome, Option<ErrCause>) {
@@ -547,14 +619,30 @@ mod tests {
         // for ~200 ms.
         let entry_bg = entry.clone();
         let bg = tokio::spawn(async move {
-            dispatch("overrun", entry_bg, &JobRunArgs::default(), None, None).await
+            dispatch(
+                "overrun",
+                entry_bg,
+                &JobRunArgs::default(),
+                None,
+                None,
+                None,
+            )
+            .await
         });
 
         // Give dispatch 1 time to grab the permit.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Dispatch 2 should observe the permit taken and skip.
-        dispatch("overrun", entry.clone(), &JobRunArgs::default(), None, None).await;
+        dispatch(
+            "overrun",
+            entry.clone(),
+            &JobRunArgs::default(),
+            None,
+            None,
+            None,
+        )
+        .await;
 
         // Only dispatch 1's handler should have actually run so far.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -582,7 +670,15 @@ mod tests {
             .await;
         let entry = registry.get("slow").await.unwrap();
 
-        dispatch("slow", entry.clone(), &JobRunArgs::default(), None, None).await;
+        dispatch(
+            "slow",
+            entry.clone(),
+            &JobRunArgs::default(),
+            None,
+            None,
+            None,
+        )
+        .await;
 
         // The timeout fired; last_outcome must be Err.
         let state = entry.state.lock().unwrap();

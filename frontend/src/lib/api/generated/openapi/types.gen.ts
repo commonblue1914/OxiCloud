@@ -1086,6 +1086,26 @@ export type CreateShareDto = {
 };
 
 /**
+ * Create a tenant and its first owner.
+ */
+export type CreateTenantDto = {
+    display_name: string;
+    hostnames: Array<string>;
+    owner_email: string;
+    /**
+     * Initial password of the tenant's owner.
+     */
+    owner_password: string;
+    owner_username: string;
+    slug: string;
+};
+
+export type CreateTenantResponseDto = {
+    owner: PublicUserDto;
+    tenant: TenantDto;
+};
+
+/**
  * Request body for creating an upload session
  */
 export type CreateUploadRequest = {
@@ -6472,6 +6492,23 @@ export type SubjectInputDto = {
 };
 
 export type SubjectTypeDto = 'user' | 'group' | 'token';
+
+/**
+ * A tenant as the platform operator sees it.
+ */
+export type TenantDto = {
+    display_name: string;
+    /**
+     * Hostnames that route to this tenant, lowercase, without port.
+     */
+    hostnames: Array<string>;
+    id: string;
+    slug: string;
+    /**
+     * `active` or `suspended`.
+     */
+    state: string;
+};
 
 export type ThemeDiagnosticDto = {
     reason: string;
@@ -14744,6 +14781,128 @@ export type ListPhotosResourcesResponses = {
 };
 
 export type ListPhotosResourcesResponse = ListPhotosResourcesResponses[keyof ListPhotosResourcesResponses];
+
+export type ListTenantsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/platform/tenants';
+};
+
+export type ListTenantsErrors = {
+    /**
+     * Not the platform tenant
+     */
+    404: ApiErrorBody;
+};
+
+export type ListTenantsError = ListTenantsErrors[keyof ListTenantsErrors];
+
+export type ListTenantsResponses = {
+    /**
+     * Every tenant with its hostnames
+     */
+    200: Array<TenantDto>;
+};
+
+export type ListTenantsResponse = ListTenantsResponses[keyof ListTenantsResponses];
+
+export type CreateTenantData = {
+    body: CreateTenantDto;
+    path?: never;
+    query?: never;
+    url: '/api/platform/tenants';
+};
+
+export type CreateTenantErrors = {
+    /**
+     * Invalid slug, hostname, or owner details
+     */
+    400: ApiErrorBody;
+    /**
+     * Not the platform tenant
+     */
+    404: ApiErrorBody;
+    /**
+     * Slug or hostname already registered
+     */
+    409: ApiErrorBody;
+};
+
+export type CreateTenantError = CreateTenantErrors[keyof CreateTenantErrors];
+
+export type CreateTenantResponses = {
+    /**
+     * Tenant and its owner created
+     */
+    201: CreateTenantResponseDto;
+};
+
+export type CreateTenantResponse = CreateTenantResponses[keyof CreateTenantResponses];
+
+export type ActivateTenantData = {
+    body?: never;
+    path: {
+        /**
+         * Tenant UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/platform/tenants/{id}/activate';
+};
+
+export type ActivateTenantErrors = {
+    /**
+     * No such tenant, or not the platform tenant
+     */
+    404: ApiErrorBody;
+};
+
+export type ActivateTenantError = ActivateTenantErrors[keyof ActivateTenantErrors];
+
+export type ActivateTenantResponses = {
+    /**
+     * Tenant active again
+     */
+    200: TenantDto;
+};
+
+export type ActivateTenantResponse = ActivateTenantResponses[keyof ActivateTenantResponses];
+
+export type SuspendTenantData = {
+    body?: never;
+    path: {
+        /**
+         * Tenant UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/platform/tenants/{id}/suspend';
+};
+
+export type SuspendTenantErrors = {
+    /**
+     * The default tenant cannot be suspended
+     */
+    400: ApiErrorBody;
+    /**
+     * No such tenant, or not the platform tenant
+     */
+    404: ApiErrorBody;
+};
+
+export type SuspendTenantError = SuspendTenantErrors[keyof SuspendTenantErrors];
+
+export type SuspendTenantResponses = {
+    /**
+     * Tenant suspended; its hostnames answer 403
+     */
+    200: TenantDto;
+};
+
+export type SuspendTenantResponse = SuspendTenantResponses[keyof SuspendTenantResponses];
 
 export type ListPlaylistsData = {
     body?: never;

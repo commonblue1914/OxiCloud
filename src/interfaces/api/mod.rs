@@ -233,6 +233,11 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         // Users handler — public profile lookup (auth-required, but
         // returns the callee's public view, not `/me`'s self-view).
         handlers::users_handler::get_user_profile,
+        // Platform tenant management (multi-tenant deployments)
+        handlers::platform_tenant_handler::list_tenants,
+        handlers::platform_tenant_handler::create_tenant,
+        handlers::platform_tenant_handler::suspend_tenant,
+        handlers::platform_tenant_handler::activate_tenant,
         // Batch handlers (free functions)
         handlers::batch_handler::move_files_batch,
         handlers::batch_handler::copy_files_batch,
@@ -581,6 +586,9 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             // as "never used" by the spec linter; see the guard at the top
             // of `components(`.
             crate::domain::entities::notification::SharegrantedPayload,
+            crate::application::dtos::tenant_dto::TenantDto,
+            crate::application::dtos::tenant_dto::CreateTenantDto,
+            crate::application::dtos::tenant_dto::CreateTenantResponseDto,
             HeaderPayload,
             ProgressHeader,
             OidcExchangeDto,
@@ -806,6 +814,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         (name = "folders", description = "Folder management endpoints"),
         (name = "trash", description = "Trash / recycle bin endpoints"),
         (name = "search", description = "Search endpoints"),
+        (name = "platform", description = "Tenant management for the platform operator (multi-tenant deployments)"),
         (name = "shares", description = "Shared links endpoints"),
         (name = "favorites", description = "Favorites management endpoints"),
         (name = "recent", description = "Recent items endpoints"),
