@@ -843,6 +843,10 @@ impl StorageUsagePort for StorageUsageService {
     /// dead tuples. Runs from the same reconciliation ticker as the
     /// user sweep; failure is logged but doesn't stop the next tick.
     ///
+    /// What a drive stores is `storage.drive_stored_bytes`: its files plus
+    /// their versions (`docs/architecture/file-versions.md`). The same view
+    /// feeds `drives_consistency`, so the two cannot disagree.
+    ///
     /// Trashed files ARE included in the sum — matching the hot-path
     /// delta which never decrements on `move_to_trash`. Trash weight
     /// stays billed to the drive/user until permanent deletion (that's
@@ -855,11 +859,7 @@ impl StorageUsagePort for StorageUsageService {
             UPDATE storage.drives d
                SET used_bytes = COALESCE(t.total, 0)
               FROM storage.drives d2
-              LEFT JOIN (
-                    SELECT drive_id, SUM(size)::bigint AS total
-                      FROM storage.files
-                     GROUP BY drive_id
-                   ) t ON t.drive_id = d2.id
+              LEFT JOIN storage.drive_stored_bytes t ON t.drive_id = d2.id
              WHERE d.id = d2.id
                AND d.used_bytes IS DISTINCT FROM COALESCE(t.total, 0)
             "#,

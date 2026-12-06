@@ -30,6 +30,7 @@ const FILES_ALIAS: &str = "cnt_f";
 const MANIFEST_ALIAS: &str = "cnt_m";
 const DERIVED_ALIAS: &str = "cnt_d";
 const ATTACHED_ALIAS: &str = "cnt_a";
+const VERSIONS_ALIAS: &str = "cnt_v";
 
 /// Fragment for [`FilesReferenceSource`], as a free function so the SQL
 /// shape can be tested without constructing a pool — it is a property of
@@ -166,6 +167,45 @@ fn file_attached_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<St
     }
 }
 
+/// Fragment for [`FileVersionsReferenceSource`].
+///
+/// A version's `blob_hash` names exactly what a file's did when it was
+/// current — the row took the file's reference over — so it contributes at
+/// the same levels and with the same legacy guard as [`files_ref_sql`].
+fn versions_ref_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
+    let v = VERSIONS_ALIAS;
+    match level {
+        RefLevel::Chunk => Some(format!(
+            "(SELECT COUNT(*) FROM storage.file_versions {v}
+               WHERE {v}.blob_hash = {outer_hash_expr}
+                 AND NOT EXISTS (
+                     SELECT 1 FROM storage.chunk_manifests {MANIFEST_ALIAS}
+                      WHERE {MANIFEST_ALIAS}.file_hash = {v}.blob_hash
+                 ))"
+        )),
+        RefLevel::Manifest => Some(format!(
+            "(SELECT COUNT(*) FROM storage.file_versions {v}
+               WHERE {v}.blob_hash = {outer_hash_expr})"
+        )),
+    }
+}
+
+/// Short-circuiting existence form of [`versions_ref_sql`].
+fn versions_exists_sql(level: RefLevel, outer_hash_expr: &str) -> Option<String> {
+    let v = VERSIONS_ALIAS;
+    match level {
+        RefLevel::Chunk => Some(format!(
+            "EXISTS (SELECT 1 FROM storage.file_versions {v} \
+             WHERE {v}.blob_hash = {outer_hash_expr} \
+             AND NOT EXISTS (SELECT 1 FROM storage.chunk_manifests {MANIFEST_ALIAS} \
+             WHERE {MANIFEST_ALIAS}.file_hash = {v}.blob_hash))"
+        )),
+        RefLevel::Manifest => Some(format!(
+            "EXISTS (SELECT 1 FROM storage.file_versions {v} WHERE {v}.blob_hash = {outer_hash_expr})"
+        )),
+    }
+}
+
 /// Every built-in blob-reference source, in one place.
 ///
 /// THE definition of "what references a blob". `BlobHandler::new` uses it
@@ -183,7 +223,11 @@ pub fn built_in_registry(pool: Arc<PgPool>) -> BlobReferenceRegistry {
     registry.register(Arc::new(ContentDerivedReferenceSource::new(pool.clone())));
     // Same rule as above: registered before the first attachment is written,
     // so dedup_gc's reap predicate already knows the table exists.
-    registry.register(Arc::new(FileAttachedReferenceSource::new(pool)));
+    registry.register(Arc::new(FileAttachedReferenceSource::new(pool.clone())));
+    // Same rule again, and the one with the most at stake: a version is the
+    // ONLY thing keeping its content alive, so a reap predicate that did
+    // not know this table would delete restorable history on its first run.
+    registry.register(Arc::new(FileVersionsReferenceSource::new(pool)));
     registry
 }
 
@@ -262,6 +306,80 @@ impl BlobReferenceSource for FilesReferenceSource {
         .await
         .map_err(|e| DomainError::internal_error("BlobRefSource", format!("files page: {e}")))?;
 
+        let next = rows
+            .last()
+            .map(|r| r.get::<Uuid, _>("id").as_bytes().to_vec())
+            .filter(|_| rows.len() == limit);
+        let hashes = rows
+            .iter()
+            .map(|r| r.get::<String, _>("blob_hash"))
+            .collect();
+        Ok((hashes, next))
+    }
+}
+
+// ─── storage.file_versions ───────────────────────────────────────────────
+
+/// References held by `storage.file_versions.blob_hash` — the content a
+/// file used to have. See `docs/architecture/file-versions.md`.
+pub struct FileVersionsReferenceSource {
+    pool: Arc<PgPool>,
+}
+
+impl FileVersionsReferenceSource {
+    pub fn new(pool: Arc<PgPool>) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl BlobReferenceSource for FileVersionsReferenceSource {
+    fn source_name(&self) -> &'static str {
+        "file_versions"
+    }
+
+    fn ref_count_sql(&self, level: RefLevel, outer_hash_expr: &str) -> Option<String> {
+        versions_ref_sql(level, outer_hash_expr)
+    }
+
+    fn ref_exists_sql(&self, level: RefLevel, outer_hash_expr: &str) -> Option<String> {
+        versions_exists_sql(level, outer_hash_expr)
+    }
+
+    async fn count_references(&self, blob_hash: &str) -> Result<u64, DomainError> {
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM storage.file_versions WHERE blob_hash = $1")
+                .bind(blob_hash)
+                .fetch_one(self.pool.as_ref())
+                .await
+                .map_err(|e| {
+                    DomainError::internal_error("BlobRefSource", format!("versions count: {e}"))
+                })?;
+        Ok(n.max(0) as u64)
+    }
+
+    async fn list_referenced_blobs(
+        &self,
+        cursor: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<(Vec<String>, Option<Vec<u8>>), DomainError> {
+        // Paged by the version's own PK, like files: `blob_hash` is not
+        // unique and would skip or repeat rows.
+        let after: Option<Uuid> = match cursor {
+            Some(bytes) => Some(decode_uuid_cursor(&bytes)?),
+            None => None,
+        };
+        let rows = sqlx::query(
+            "SELECT id, blob_hash FROM storage.file_versions
+              WHERE ($1::uuid IS NULL OR id > $1)
+              ORDER BY id
+              LIMIT $2",
+        )
+        .bind(after)
+        .bind(limit as i64)
+        .fetch_all(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("BlobRefSource", format!("versions page: {e}")))?;
         let next = rows
             .last()
             .map(|r| r.get::<Uuid, _>("id").as_bytes().to_vec())

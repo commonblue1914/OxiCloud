@@ -4818,7 +4818,8 @@ mod tests {
        FROM storage.chunk_manifests m
       WHERE NOT (EXISTS (SELECT 1 FROM storage.files cnt_f WHERE cnt_f.blob_hash = m.file_hash)
         OR EXISTS (SELECT 1 FROM storage.content_derived_blobs cnt_d WHERE cnt_d.blob_hash = m.file_hash)
-        OR EXISTS (SELECT 1 FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash))
+        OR EXISTS (SELECT 1 FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash)
+        OR EXISTS (SELECT 1 FROM storage.file_versions cnt_v WHERE cnt_v.blob_hash = m.file_hash))
         AND m.referenced_at < now() - ($2::int * interval '1 second')
       LIMIT $1
  )
@@ -4881,7 +4882,8 @@ mod tests {
                               WHERE f.blob_hash = b.hash
                          )
                          AND NOT (EXISTS (SELECT 1 FROM storage.files cnt_f WHERE cnt_f.blob_hash = b.hash AND NOT EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE cnt_m.file_hash = cnt_f.blob_hash))
-        OR EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE b.hash = ANY(cnt_m.chunk_hashes)))
+        OR EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE b.hash = ANY(cnt_m.chunk_hashes))
+        OR EXISTS (SELECT 1 FROM storage.file_versions cnt_v WHERE cnt_v.blob_hash = b.hash AND NOT EXISTS (SELECT 1 FROM storage.chunk_manifests cnt_m WHERE cnt_m.file_hash = cnt_v.blob_hash)))
                        LIMIT $1
                   )
                   RETURNING hash, size

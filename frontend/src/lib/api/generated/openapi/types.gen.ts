@@ -2855,6 +2855,45 @@ export type FileDto = {
 };
 
 /**
+ * One stored version of a file's content, newest first in a listing.
+ */
+export type FileVersionDto = {
+    /**
+     * BLAKE3 of this version's content (same key as `FileDto.content_hash`).
+     */
+    content_hash: string;
+    /**
+     * The file this is a version of.
+     */
+    file_id: string;
+    /**
+     * Version id — names the version only together with its file id.
+     */
+    id: string;
+    mime_type: string;
+    /**
+     * When this content was written (its content clock while current, RFC 3339 UTC).
+     */
+    modified_at: string;
+    /**
+     * Who wrote this content, when known.
+     */
+    modified_by?: string | null;
+    /**
+     * Size of this version's content in bytes.
+     */
+    size: number;
+    /**
+     * When a later write replaced it (server clock, RFC 3339 UTC).
+     */
+    superseded_at: string;
+    /**
+     * Whose write replaced it, when known.
+     */
+    superseded_by?: string | null;
+};
+
+/**
  * Single crumb in the walk from the drive root (or share-boundary) down
  * to the leaf. Present only for ancestors the caller has Read on; the
  * walk stops at the first inaccessible parent.
@@ -13213,6 +13252,142 @@ export type UploadThumbnailResponses = {
 };
 
 export type UploadThumbnailResponse = UploadThumbnailResponses[keyof UploadThumbnailResponses];
+
+export type ListFileVersionsData = {
+    body?: never;
+    path: {
+        /**
+         * File ID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/files/{id}/versions';
+};
+
+export type ListFileVersionsErrors = {
+    /**
+     * File not found or not readable
+     */
+    404: ApiErrorBody;
+};
+
+export type ListFileVersionsError = ListFileVersionsErrors[keyof ListFileVersionsErrors];
+
+export type ListFileVersionsResponses = {
+    /**
+     * The file's versions, newest first. The current content is the file itself and is not listed.
+     */
+    200: Array<FileVersionDto>;
+};
+
+export type ListFileVersionsResponse = ListFileVersionsResponses[keyof ListFileVersionsResponses];
+
+export type DeleteFileVersionData = {
+    body?: never;
+    path: {
+        /**
+         * File ID
+         */
+        id: string;
+        /**
+         * Version ID
+         */
+        version_id: string;
+    };
+    query?: never;
+    url: '/api/files/{id}/versions/{version_id}';
+};
+
+export type DeleteFileVersionErrors = {
+    /**
+     * File or version not found, or file not writable
+     */
+    404: ApiErrorBody;
+};
+
+export type DeleteFileVersionError = DeleteFileVersionErrors[keyof DeleteFileVersionErrors];
+
+export type DeleteFileVersionResponses = {
+    /**
+     * Version deleted; its bytes no longer count against quota
+     */
+    204: void;
+};
+
+export type DeleteFileVersionResponse = DeleteFileVersionResponses[keyof DeleteFileVersionResponses];
+
+export type DownloadFileVersionData = {
+    body?: never;
+    path: {
+        /**
+         * File ID
+         */
+        id: string;
+        /**
+         * Version ID
+         */
+        version_id: string;
+    };
+    query?: never;
+    url: '/api/files/{id}/versions/{version_id}/content';
+};
+
+export type DownloadFileVersionErrors = {
+    /**
+     * File or version not found, or file not readable
+     */
+    404: ApiErrorBody;
+};
+
+export type DownloadFileVersionError = DownloadFileVersionErrors[keyof DownloadFileVersionErrors];
+
+export type DownloadFileVersionResponses = {
+    /**
+     * The version's exact bytes, as an attachment
+     */
+    200: Blob | File;
+};
+
+export type DownloadFileVersionResponse = DownloadFileVersionResponses[keyof DownloadFileVersionResponses];
+
+export type RestoreFileVersionData = {
+    body?: never;
+    path: {
+        /**
+         * File ID
+         */
+        id: string;
+        /**
+         * Version ID
+         */
+        version_id: string;
+    };
+    query?: never;
+    url: '/api/files/{id}/versions/{version_id}/restore';
+};
+
+export type RestoreFileVersionErrors = {
+    /**
+     * File or version not found, or file not writable
+     */
+    404: ApiErrorBody;
+    /**
+     * Storage quota exceeded
+     */
+    507: ApiErrorBody;
+};
+
+export type RestoreFileVersionError = RestoreFileVersionErrors[keyof RestoreFileVersionErrors];
+
+export type RestoreFileVersionResponses = {
+    /**
+     * The file, whose current content is now the restored version's. The content it replaced became a version.
+     */
+    200: FileDto;
+};
+
+export type RestoreFileVersionResponse = RestoreFileVersionResponses[keyof RestoreFileVersionResponses];
 
 export type ListRootFoldersData = {
     body?: never;

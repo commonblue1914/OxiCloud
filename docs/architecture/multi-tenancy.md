@@ -127,6 +127,15 @@ tenants are skipped, and a failure in any tenant fails the run.
 (trash purge → blob GC → `backend_reclaim` unlink) never sees another's
 rows or files.
 
+## File versions (M2)
+
+File versions (`docs/architecture/file-versions.md`) are tenant-isolated and
+stay **on** in multi-tenant mode. `storage.file_versions` is tenant-scoped
+like `storage.files` (RLS `tenant_isolation`, composite FK
+`(file_id, tenant_id)`), and a version's blob reference lives in the same
+tenant blob namespace as the file it came from. The version endpoints sit
+under `/api/files/*`, which the allowlist already serves.
+
 ## Tenant administration
 
 `/api/platform/tenants` (default tenant, Owner role, admin scope):
@@ -151,5 +160,6 @@ existing `/api/admin/users` and `/api/admin/sessions`.
 | What | Where |
 |---|---|
 | Two tenants end to end: upload, list, share, download, cross-tenant refusals, disabled surfaces, cleanup isolation, revocation of each credential type, suspended membership | `tests/multitenant/run.sh` (Hurl + DB/disk checks) |
-| Runtime role + one-connection pool: missing/stale context sees nothing, foreign writes refused, cross-tenant FK rejected | `tests/multi_tenant_db_isolation.rs` (`--features integration_tests`) |
+| Runtime role + one-connection pool: missing/stale context sees nothing, foreign writes refused, cross-tenant FK rejected; every app table is tenant-scoped or on the platform list; every FK between tenant tables carries `tenant_id` | `tests/multi_tenant_db_isolation.rs` (`--features integration_tests`) |
+| File versions across tenants: every version door 404s across tenants, mixed file/version ids refused, deleting one tenant's version leaves the other's identical bytes | `tests/multitenant/12_versions.hurl` + DB checks in `run.sh` |
 | Context rules, routing, hostname parsing, allowlist | unit tests in `tenant_context.rs`, `tenant_routed_blob_backend.rs`, `tenant_ports.rs`, `middleware/tenant.rs` |

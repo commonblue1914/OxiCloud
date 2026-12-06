@@ -76,6 +76,7 @@ src/
 - [Caching Architecture →](/architecture/caching)
 - [Resource Listing API →](/architecture/resource-listing)
 - [Storage Quotas →](/architecture/storage-quotas)
+- [File Versions →](/architecture/file-versions) — every content change keeps the replaced bytes as an immutable, tenant-scoped version; restore, retention, and why history counts against quota but never blocks a save
 - [Backend Storage →](/architecture/backend-storage)
 - [Multi-Tenancy →](/architecture/multi-tenancy) — hostname-bound tenants on one server: task-scoped tenant context, row-level security with a non-owner runtime role, per-tenant blob namespaces and job runs; what is switched off in this mode
 - [Derived and Attached Blobs →](/architecture/derived-and-attached-blobs) — thumbnails, transcodes and uploaded previews: why content-keyed and file-keyed artifacts need separate tables

@@ -502,7 +502,9 @@ mod tests {
      ((SELECT COUNT(*) FROM storage.files cnt_f
                WHERE cnt_f.blob_hash = m.file_hash)
  + (SELECT COUNT(*) FROM storage.content_derived_blobs cnt_d WHERE cnt_d.blob_hash = m.file_hash)
- + (SELECT COUNT(*) FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash))::bigint AS actual_ref_count
+ + (SELECT COUNT(*) FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash)
+ + (SELECT COUNT(*) FROM storage.file_versions cnt_v
+               WHERE cnt_v.blob_hash = m.file_hash))::bigint AS actual_ref_count
    FROM storage.chunk_manifests m
   WHERE ($1::text IS NULL OR m.file_hash > $1)
   ORDER BY m.file_hash
@@ -533,8 +535,9 @@ mod tests {
     /// operator using `?repair=true` shouldn't see the detection
     /// formula report drift the repair formula can't clear.
     ///
-    /// Ships the three-term formula (`storage.files` +
-    /// `storage.content_derived_blobs` + `storage.file_attached_blobs`)
+    /// Ships the four-term formula (`storage.files` +
+    /// `storage.content_derived_blobs` + `storage.file_attached_blobs` +
+    /// `storage.file_versions`)
     /// twice — once in SET, once in the `<>` guard. Both must stay
     /// identical so the guard is meaningful (else the UPDATE would fire
     /// on drift the SET doesn't fix).
@@ -545,12 +548,16 @@ mod tests {
             SET ref_count = ((SELECT COUNT(*) FROM storage.files cnt_f
                WHERE cnt_f.blob_hash = m.file_hash)
  + (SELECT COUNT(*) FROM storage.content_derived_blobs cnt_d WHERE cnt_d.blob_hash = m.file_hash)
- + (SELECT COUNT(*) FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash))::bigint
+ + (SELECT COUNT(*) FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash)
+ + (SELECT COUNT(*) FROM storage.file_versions cnt_v
+               WHERE cnt_v.blob_hash = m.file_hash))::bigint
           WHERE m.file_hash = $1
             AND m.ref_count <> ((SELECT COUNT(*) FROM storage.files cnt_f
                WHERE cnt_f.blob_hash = m.file_hash)
  + (SELECT COUNT(*) FROM storage.content_derived_blobs cnt_d WHERE cnt_d.blob_hash = m.file_hash)
- + (SELECT COUNT(*) FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash))::bigint"#;
+ + (SELECT COUNT(*) FROM storage.file_attached_blobs cnt_a WHERE cnt_a.blob_hash = m.file_hash)
+ + (SELECT COUNT(*) FROM storage.file_versions cnt_v
+               WHERE cnt_v.blob_hash = m.file_hash))::bigint"#;
         assert_eq!(sql, expected, "manifest repair statement changed:\n{sql}");
     }
 }

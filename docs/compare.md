@@ -111,7 +111,7 @@ Legend: ✅ shipped · 🟡 partial · ❌ not implemented · 🔮 future-friend
 | **Operations / governance** | | | | |
 | Structured audit log (stable event / reason vocabulary) | ✅ (`target: "audit"` tracing → syslog / stdout) | ✅ (Workspace Audit) | ✅ (Business) | ✅ (Purview) |
 | Trash / retention | ✅ | ✅ (30d) | ✅ | ✅ |
-| Versioning | ❌ (`collab.doc_snapshots` reserved) | ✅ | ✅ | ✅ |
+| Versioning | ✅ immutable versions, restore, retention; count against quota (`docs/architecture/file-versions.md`) | ✅ | ✅ | ✅ |
 | Recoverable background jobs (pause + resume on transient errors) | ✅ | opaque | opaque | opaque |
 | Rate limiting (per-endpoint tiered) | ✅ | ✅ | ✅ | ✅ |
 | DLP / sensitivity labels | ❌ | ✅ (Workspace+) | ✅ (Business+) | ✅ (Purview) |
@@ -176,9 +176,10 @@ Legend: ✅ shipped · 🟡 partial · ❌ not implemented · 🔮 future-friend
 
 Listed in rough priority of how often customers would ask:
 
-1. **Versioning** — file history / restore previous versions. Big gap vs all
-   three majors. `collab.doc_snapshots` reserves the schema; the user-facing
-   history + restore surface is deferred.
+1. **Versioning** — shipped server-side in the multi-tenant fork's M2
+   (`docs/architecture/file-versions.md`): every save keeps the replaced
+   bytes, with list, download, restore and retention over REST. Still
+   missing: a web UI panel and NextCloud's versions DAV endpoint.
 2. **Sensitivity labels / DLP** — enterprise-only, but customers in regulated
    industries will ask.
 3. **Comments / annotations on files** — Drive / Dropbox / OneDrive all have

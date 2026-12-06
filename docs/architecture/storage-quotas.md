@@ -38,6 +38,15 @@ The dashboard also exposes aggregate quota stats such as:
 - users above 80% usage
 - users over quota
 
+## File Versions
+
+Old versions of a file count against the same quota as the file: a
+drive's usage is its files **plus their versions**
+(`storage.drive_stored_bytes`). When a save would push a drive or a
+user's envelope over its limit, the oldest versions are pruned first,
+so a save is never refused because of history alone. See
+[File Versions](file-versions.md#quota).
+
 ## Deduplication Interaction
 
 Storage usage is calculated based on **logical file size** (what the user uploaded), not physical blob size. This means:

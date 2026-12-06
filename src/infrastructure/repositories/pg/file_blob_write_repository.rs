@@ -14,6 +14,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::application::dtos::display_helpers::category_order_for;
+use crate::application::ports::file_version_ports::FileVersionPolicy;
 use crate::application::ports::storage_ports::{CopyFolderTreeResult, FileWritePort};
 use crate::common::errors::DomainError;
 use crate::domain::entities::file::File;
@@ -32,6 +33,11 @@ pub struct FileBlobWriteRepository {
     /// cache. Content swaps and hard deletes invalidate the mapping here
     /// so the read side can never serve a stale blob after a PUT update.
     hash_cache: Cache<String, String>,
+    /// Whether a content swap keeps the replaced bytes as a version, and
+    /// how many per file. Disabled by `new` (upstream behaviour: the old
+    /// reference is released); production DI wires the configured policy
+    /// through [`Self::with_version_policy`].
+    versions: FileVersionPolicy,
 }
 
 /// Shared single-round-trip CTE that inserts into `storage.files` and
@@ -135,7 +141,14 @@ impl FileBlobWriteRepository {
             pool,
             dedup,
             hash_cache,
+            versions: FileVersionPolicy::disabled(),
         }
+    }
+
+    /// Keep replaced content as file versions (docs/architecture/file-versions.md).
+    pub fn with_version_policy(mut self, policy: FileVersionPolicy) -> Self {
+        self.versions = policy;
+        self
     }
 
     /// Release an ingest's blob reference that the caller refused before
@@ -157,6 +170,7 @@ impl FileBlobWriteRepository {
             ),
             dedup: Arc::new(BlobHandler::new_stub()),
             hash_cache: Cache::builder().max_capacity(10_000).build(),
+            versions: FileVersionPolicy::disabled(),
         }
     }
 
@@ -312,12 +326,14 @@ impl FileBlobWriteRepository {
         // can carry their reasoning inline without putting `--` comments in
         // the SQL itself; it is still one `&'static str` at compile time, as
         // in `pg_job_store::RUN_SUMMARY_SELECT_LIST`.
-        let (old_hash, content_modified_at, matched) =
+        let (old_hash, content_modified_at, matched, drive_id, versioned, version_delta) =
             match retry_on_deadlock("files.swap_blob_hash", || {
-                sqlx::query_as::<_, (String, i64, bool)>(concat!(
+                sqlx::query_as::<_, (String, i64, bool, Uuid, bool, i64)>(concat!(
                     r#"
                 WITH old AS (
-                    SELECT id, blob_hash FROM storage.files WHERE id = $3::uuid FOR UPDATE
+                    SELECT id, tenant_id, drive_id, blob_hash, size, mime_type,
+                           content_modified_at, content_modified_by
+                      FROM storage.files WHERE id = $3::uuid FOR UPDATE
                 ),
                 upd AS (
                 UPDATE storage.files f
@@ -373,10 +389,61 @@ impl FileBlobWriteRepository {
                     ON CONFLICT (file_id, user_id)
                         DO UPDATE SET touched_at = GREATEST(
                             storage.file_content_touches.touched_at, EXCLUDED.touched_at)
+                ),
+"#,
+                    // File versions (docs/architecture/file-versions.md).
+                    //
+                    // The replaced bytes become a version row IN THIS
+                    // STATEMENT, and that row takes over the reference the
+                    // file row held on them — nothing is released and
+                    // re-taken, so there is no instant at which the old
+                    // content is unreferenced and reapable. Same guard as
+                    // the touch (`matched`): a lost compare-and-swap keeps
+                    // no version. Same-content rewrites keep none either:
+                    // the bytes did not change, so there is nothing to
+                    // restore, and the surplus reference is released below
+                    // exactly as before.
+                    //
+                    // The values come from `old`, which every sub-statement
+                    // reads from the same pre-UPDATE snapshot — i.e. the
+                    // content clock and principal of the bytes as they were
+                    // while current.
+                    r#"
+                ver AS (
+                    INSERT INTO storage.file_versions
+                        (tenant_id, file_id, blob_hash, size, mime_type,
+                         content_modified_at, content_modified_by, superseded_by)
+                    SELECT old.tenant_id, old.id, old.blob_hash, old.size, old.mime_type,
+                           old.content_modified_at, old.content_modified_by, $5
+                      FROM old JOIN upd ON upd.file_id = old.id
+                     WHERE $7 AND upd.matched AND old.blob_hash <> $1
+                    RETURNING size
+                ),
+"#,
+                    // Per-file cap: keep the newest `$8 - 1` existing
+                    // versions plus the one inserted above. The subquery
+                    // reads the snapshot (the new row is not in it), which
+                    // is what makes `OFFSET $8 - 1` the right cut. The
+                    // per-row trigger on `file_versions` releases each
+                    // pruned version's blob reference.
+                    r#"
+                pruned AS (
+                    DELETE FROM storage.file_versions v
+                     WHERE $8 > 0
+                       AND EXISTS (SELECT 1 FROM ver)
+                       AND v.id IN (SELECT pv.id FROM storage.file_versions pv
+                                     WHERE pv.file_id = $3::uuid
+                                     ORDER BY pv.superseded_at DESC, pv.id DESC
+                                     OFFSET GREATEST($8 - 1, 0))
+                    RETURNING v.size
                 )
-                SELECT old_hash,
-                       EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                       matched
+                SELECT upd.old_hash,
+                       EXTRACT(EPOCH FROM upd.content_modified_at)::bigint,
+                       upd.matched,
+                       (SELECT drive_id FROM old),
+                       EXISTS (SELECT 1 FROM ver),
+                       (COALESCE((SELECT SUM(size) FROM ver), 0)
+                        - COALESCE((SELECT SUM(size) FROM pruned), 0))::bigint
                   FROM upd
                 "#
                 ))
@@ -386,6 +453,8 @@ impl FileBlobWriteRepository {
                 .bind(modified_at.map(|t| t as f64))
                 .bind(caller_id)
                 .bind(expected_hash)
+                .bind(self.versions.enabled)
+                .bind(self.versions.max_per_file as i32)
                 .fetch_optional(self.pool.as_ref())
             })
             .await
@@ -447,7 +516,14 @@ impl FileBlobWriteRepository {
         // in the caller. Best-effort by design: a failure here over-counts
         // (a storage leak), which `blobs_consistency` detects and repairs,
         // whereas failing the request would discard a write that succeeded.
-        if let Err(e) = self.dedup.remove_reference(&old_hash).await {
+        //
+        // Unless a version took it: then the row's old reference now
+        // belongs to `storage.file_versions`, and releasing it here would
+        // leave the version naming content nothing pins — the next GC
+        // would reap restorable history.
+        if versioned {
+            self.settle_version_bytes(drive_id, version_delta).await;
+        } else if let Err(e) = self.dedup.remove_reference(&old_hash).await {
             tracing::warn!(
                 "Failed to decrement old blob ref {}: {}",
                 &old_hash[..12],
@@ -456,6 +532,35 @@ impl FileBlobWriteRepository {
         }
 
         Ok((new_hash.to_string(), content_modified_at))
+    }
+
+    /// Charge `delta` bytes of version history to `drive_id` (and its
+    /// personal owner), then prune the oldest versions if a cap is now
+    /// exceeded — `storage.file_versions_settle`. Best-effort like every
+    /// other usage delta: the counters are a cache the `usage_reconcile`
+    /// sweep recomputes, so a failure here is a bounded drift, never a
+    /// failed write.
+    async fn settle_version_bytes(&self, drive_id: Uuid, delta: i64) {
+        match sqlx::query_scalar::<_, i64>("SELECT storage.file_versions_settle($1, $2)")
+            .bind(drive_id)
+            .bind(delta)
+            .fetch_one(self.pool.as_ref())
+            .await
+        {
+            Ok(pruned) if pruned > 0 => tracing::info!(
+                target: "audit",
+                event = "file_versions.pruned_for_quota",
+                drive_id = %drive_id,
+                pruned_bytes = pruned,
+                "🗂️ oldest file versions pruned to keep the drive within its quota",
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(
+                drive_id = %drive_id,
+                delta,
+                "file version usage settle failed (usage_reconcile will correct it): {e}"
+            ),
+        }
     }
 
     /// Register a file row pointing at a blob already stored in the chunk
@@ -1911,6 +2016,160 @@ mod content_provenance_tests {
             vec![alice],
             "the losing racer must not claim a lane"
         );
+    }
+
+    // ── File versions (docs/architecture/file-versions.md) ──────────────
+    //
+    // The version row is written INSIDE `swap_blob_hash`'s statement, so its
+    // guards (CAS, same-content, per-file cap) are SQL and only a real
+    // database can show them.
+
+    const HASH_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const HASH_D: &str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+    fn versioned_repo(pool: Arc<PgPool>, max_per_file: u32) -> FileBlobWriteRepository {
+        repo(pool).with_version_policy(FileVersionPolicy {
+            enabled: true,
+            max_per_file,
+        })
+    }
+
+    /// `(blob_hash, content_modified_by, superseded_by)`, newest first.
+    async fn versions_of(pool: &PgPool, file: Uuid) -> Vec<(String, Option<Uuid>, Option<Uuid>)> {
+        sqlx::query_as(
+            "SELECT blob_hash, content_modified_by, superseded_by
+               FROM storage.file_versions
+              WHERE file_id = $1
+              ORDER BY superseded_at DESC, id DESC",
+        )
+        .bind(file)
+        .fetch_all(pool)
+        .await
+        .expect("read versions")
+    }
+
+    /// The bytes a save replaces are kept, credited to whoever wrote THEM
+    /// (not the saver), and stamped with the saver as the one who replaced
+    /// them. This is the row a restore later installs.
+    #[tokio::test]
+    async fn an_overwrite_keeps_the_replaced_content_as_a_version() {
+        let (pool, scope) = test_pool("ver-keep").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let bob = user(&pool, &scope, "bob").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+
+        versioned_repo(pool.clone(), 0)
+            .swap_blob_hash(&file.to_string(), HASH_B, 9, None, bob, None)
+            .await
+            .expect("swap");
+
+        assert_eq!(
+            versions_of(&pool, file).await,
+            vec![(HASH_A.to_string(), Some(alice), Some(bob))]
+        );
+        let (size, tenant_matches): (i64, bool) = sqlx::query_as(
+            "SELECT v.size, v.tenant_id = f.tenant_id
+               FROM storage.file_versions v JOIN storage.files f ON f.id = v.file_id
+              WHERE v.file_id = $1",
+        )
+        .bind(file)
+        .fetch_one(pool.as_ref())
+        .await
+        .expect("version row");
+        assert_eq!(size, 3, "the OLD size, not the new one");
+        assert!(tenant_matches, "a version belongs to its file's tenant");
+    }
+
+    /// Rewriting identical bytes changes nothing restorable, so no version —
+    /// and the caller's surplus reference is released as before (the
+    /// `manifest_refcount_mismatch` fix above), not parked in a duplicate
+    /// version that would pin the content forever.
+    #[tokio::test]
+    async fn a_same_content_rewrite_keeps_no_version() {
+        let (pool, scope) = test_pool("ver-same").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+
+        versioned_repo(pool.clone(), 0)
+            .swap_blob_hash(&file.to_string(), HASH_A, 3, None, alice, None)
+            .await
+            .expect("swap");
+        assert!(versions_of(&pool, file).await.is_empty());
+    }
+
+    /// A lost compare-and-swap wrote nothing, so it must not keep a version
+    /// either — otherwise a racer that changed nothing would leave a
+    /// "previous version" identical to the current content.
+    #[tokio::test]
+    async fn a_failed_compare_and_swap_keeps_no_version() {
+        let (pool, scope) = test_pool("ver-cas").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+
+        versioned_repo(pool.clone(), 0)
+            .swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, Some(HASH_C))
+            .await
+            .expect_err("lost CAS");
+        assert!(versions_of(&pool, file).await.is_empty());
+    }
+
+    /// The per-file cap keeps the NEWEST versions, in the same statement as
+    /// the insert: never one more than the cap, not even transiently.
+    #[tokio::test]
+    async fn the_per_file_cap_keeps_the_newest_versions() {
+        let (pool, scope) = test_pool("ver-cap").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+        let r = versioned_repo(pool.clone(), 2);
+        for next in [HASH_B, HASH_C, HASH_D] {
+            r.swap_blob_hash(&file.to_string(), next, 3, None, alice, None)
+                .await
+                .expect("swap");
+        }
+        let kept: Vec<String> = versions_of(&pool, file)
+            .await
+            .into_iter()
+            .map(|(h, _, _)| h)
+            .collect();
+        assert_eq!(kept, vec![HASH_C.to_string(), HASH_B.to_string()]);
+    }
+
+    /// Upstream behaviour is preserved when the policy is off (and for
+    /// every constructor that does not opt in).
+    #[tokio::test]
+    async fn no_version_is_kept_when_versioning_is_off() {
+        let (pool, scope) = test_pool("ver-off").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+
+        repo(pool.clone())
+            .swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, None)
+            .await
+            .expect("swap");
+        assert!(versions_of(&pool, file).await.is_empty());
+    }
+
+    /// Permanently deleting a file takes its history with it (FK cascade),
+    /// and the row trigger releases each version's reference.
+    #[tokio::test]
+    async fn deleting_a_file_deletes_its_versions() {
+        let (pool, scope) = test_pool("ver-del").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let file = file_authored_by(&pool, &scope, folder, drive, alice, "file.txt").await;
+        let r = versioned_repo(pool.clone(), 0);
+        r.swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, None)
+            .await
+            .expect("swap");
+        assert_eq!(versions_of(&pool, file).await.len(), 1);
+
+        r.delete_file(&file.to_string()).await.expect("delete");
+        assert!(versions_of(&pool, file).await.is_empty());
     }
 
     /// A copy PRESERVES the content clock and its principal, and inherits the

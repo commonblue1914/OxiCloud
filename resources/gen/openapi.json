@@ -11924,6 +11924,247 @@
         }
       }
     },
+    "/api/files/{id}/versions": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "operationId": "list_file_versions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "File ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file's versions, newest first. The current content is the file itself and is not listed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/FileVersionDto"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "File not found or not readable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:ro"
+          ]
+        }
+      }
+    },
+    "/api/files/{id}/versions/{version_id}": {
+      "delete": {
+        "tags": [
+          "files"
+        ],
+        "operationId": "delete_file_version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "File ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version_id",
+            "in": "path",
+            "description": "Version ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Version deleted; its bytes no longer count against quota"
+          },
+          "404": {
+            "description": "File or version not found, or file not writable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:rw"
+          ]
+        }
+      }
+    },
+    "/api/files/{id}/versions/{version_id}/content": {
+      "get": {
+        "tags": [
+          "files"
+        ],
+        "operationId": "download_file_version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "File ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version_id",
+            "in": "path",
+            "description": "Version ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The version's exact bytes, as an attachment",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "404": {
+            "description": "File or version not found, or file not readable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:ro"
+          ]
+        }
+      }
+    },
+    "/api/files/{id}/versions/{version_id}/restore": {
+      "post": {
+        "tags": [
+          "files"
+        ],
+        "operationId": "restore_file_version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "File ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version_id",
+            "in": "path",
+            "description": "Version ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file, whose current content is now the restored version's. The content it replaced became a version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "File or version not found, or file not writable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "Storage quota exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:rw"
+          ]
+        }
+      }
+    },
     "/api/folders": {
       "get": {
         "tags": [
@@ -22108,6 +22349,66 @@
             ],
             "format": "uuid",
             "description": "§14 provenance: user that performed the most recent mutation\nthat bumped `updated_at`. Authorship signal — distinct from\n`owner_id`. `None` when the referenced user is deleted or for\nstub/legacy files."
+          }
+        }
+      },
+      "FileVersionDto": {
+        "type": "object",
+        "description": "One stored version of a file's content, newest first in a listing.",
+        "required": [
+          "id",
+          "file_id",
+          "size",
+          "mime_type",
+          "content_hash",
+          "modified_at",
+          "superseded_at"
+        ],
+        "properties": {
+          "content_hash": {
+            "type": "string",
+            "description": "BLAKE3 of this version's content (same key as `FileDto.content_hash`)."
+          },
+          "file_id": {
+            "type": "string",
+            "description": "The file this is a version of."
+          },
+          "id": {
+            "type": "string",
+            "description": "Version id — names the version only together with its file id."
+          },
+          "mime_type": {
+            "type": "string"
+          },
+          "modified_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When this content was written (its content clock while current, RFC 3339 UTC)."
+          },
+          "modified_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who wrote this content, when known."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Size of this version's content in bytes.",
+            "minimum": 0
+          },
+          "superseded_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When a later write replaced it (server clock, RFC 3339 UTC)."
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Whose write replaced it, when known."
           }
         }
       },
