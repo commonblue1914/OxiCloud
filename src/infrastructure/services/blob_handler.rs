@@ -370,7 +370,7 @@ impl IngestGuard {
         if let Err(e) = sqlx::query(
             "INSERT INTO storage.blobs (hash, size, ref_count, orphaned_at)
              SELECT h, s, 0, now() FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
-             ON CONFLICT (hash) DO NOTHING",
+             ON CONFLICT (tenant_id, hash) DO NOTHING",
         )
         .bind(&hashes)
         .bind(&sizes)
@@ -679,7 +679,7 @@ fn blob_reap_sql(registry: &BlobReferenceRegistry) -> String {
     // left bytes with no row — invisible to this very sweep, which is
     // DB-driven. A crash between the two steps had the same effect.
     //
-    // `ON CONFLICT (hash, action) DO NOTHING`, never DO UPDATE: the intent is
+    // `ON CONFLICT (tenant_id, hash, action) DO NOTHING`, never DO UPDATE: the intent is
     // idempotent, and resetting `attempts` / `last_error` / `parked_at` would
     // defeat the backoff exactly under churn, silently un-park entries a human
     // parked, and destroy the diagnostic. The one case that should get a clean
@@ -711,7 +711,7 @@ fn blob_reap_sql(registry: &BlobReferenceRegistry) -> String {
          ), queued AS (
              INSERT INTO storage.pending_actions (hash, action, object, size_bytes)
              SELECT hash, 'deletion', 'blob', size FROM reaped
-             ON CONFLICT (hash, action) DO NOTHING
+             ON CONFLICT (tenant_id, hash, action) DO NOTHING
          )
          SELECT hash, size FROM reaped"
     )
@@ -1155,7 +1155,7 @@ impl BlobHandler {
              SELECT $1, $2, $3, $4, $5
               WHERE EXISTS (SELECT 1 FROM storage.chunk_manifests WHERE file_hash = $1)
                  OR EXISTS (SELECT 1 FROM storage.blobs           WHERE hash      = $1)
-             ON CONFLICT (source_hash, kind, variant) DO NOTHING",
+             ON CONFLICT (tenant_id, source_hash, kind, variant) DO NOTHING",
         )
         .bind(source_hash)
         .bind(kind)
@@ -1275,7 +1275,7 @@ impl BlobHandler {
              SELECT $1, $2, $3, NULL, NULL
               WHERE EXISTS (SELECT 1 FROM storage.chunk_manifests WHERE file_hash = $1)
                  OR EXISTS (SELECT 1 FROM storage.blobs           WHERE hash      = $1)
-             ON CONFLICT (source_hash, kind, variant) DO NOTHING",
+             ON CONFLICT (tenant_id, source_hash, kind, variant) DO NOTHING",
         )
         .bind(source_hash)
         .bind(kind)
@@ -1796,7 +1796,7 @@ impl BlobHandler {
                 "INSERT INTO storage.chunk_manifests
                      (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count, content_type, ref_count)
                  VALUES ($1, $2, $3, $4, $5, $6, 1)
-                 ON CONFLICT (file_hash) DO NOTHING",
+                 ON CONFLICT (tenant_id, file_hash) DO NOTHING",
             )
             .bind(file_hash)
             .bind(chunk_hashes)
@@ -2182,7 +2182,7 @@ impl BlobHandler {
             sqlx::query(
                 "INSERT INTO storage.blobs (hash, size, ref_count, orphaned_at)
                  SELECT h, s, 0, now() FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
-                 ON CONFLICT (hash) DO NOTHING",
+                 ON CONFLICT (tenant_id, hash) DO NOTHING",
             )
             .bind(&hashes)
             .bind(&sizes)
@@ -2406,7 +2406,7 @@ impl BlobHandler {
                         return Err(e);
                     }
                     let batch = std::mem::take(&mut pending);
-                    let handle = tokio::spawn(Self::settle_batch(
+                    let handle = crate::common::tenant_context::spawn(Self::settle_batch(
                         self.pool.clone(),
                         self.backend.clone(),
                         guard.state.clone(),
@@ -2470,7 +2470,7 @@ impl BlobHandler {
             let registered = sqlx::query(
                 "INSERT INTO storage.blobs (hash, size, ref_count)
                  SELECT h, s, 1 FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
-                 ON CONFLICT (hash) DO UPDATE
+                 ON CONFLICT (tenant_id, hash) DO UPDATE
                    SET ref_count = storage.blobs.ref_count + 1, orphaned_at = NULL",
             )
             .bind(&new_hashes)
@@ -3089,7 +3089,7 @@ impl BlobHandler {
                  )
                  INSERT INTO storage.pending_actions (hash, action, object, size_bytes)
                  SELECT hash, 'deletion', 'blob', size FROM reaped
-                 ON CONFLICT (hash, action) DO NOTHING",
+                 ON CONFLICT (tenant_id, hash, action) DO NOTHING",
             )
             .bind(hash)
             .execute(&mut *tx)
@@ -3205,7 +3205,7 @@ impl BlobHandler {
              ), queued AS ( \
                  INSERT INTO storage.pending_actions (hash, action, object, size_bytes) \
                  SELECT hash, 'deletion', 'blob', size FROM reaped \
-                 ON CONFLICT (hash, action) DO NOTHING \
+                 ON CONFLICT (tenant_id, hash, action) DO NOTHING \
              ) \
              SELECT hash FROM reaped",
         )
@@ -4379,7 +4379,7 @@ impl BlobHandler {
                  (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count,
                   content_type, ref_count)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (file_hash) DO NOTHING",
+             ON CONFLICT (tenant_id, file_hash) DO NOTHING",
         )
         .bind(hash)
         .bind(&chunk_hashes)
@@ -4461,7 +4461,7 @@ impl BlobHandler {
                         "INSERT INTO storage.pending_actions
                              (hash, action, object, size_bytes)
                          VALUES ($1, 'deletion', 'blob', $2)
-                         ON CONFLICT (hash, action) DO NOTHING",
+                         ON CONFLICT (tenant_id, hash, action) DO NOTHING",
                     )
                     .bind(hash)
                     .bind(total_size as i64)
@@ -4860,7 +4860,7 @@ mod tests {
     /// together. Split them and a crash — or any failure — between the two
     /// strands bytes with no row, invisible to this very sweep because it
     /// selects from `storage.blobs`. That is how 29 orphaned blobs accumulated.
-    /// `ON CONFLICT (hash, action) DO NOTHING` is equally deliberate: DO UPDATE
+    /// `ON CONFLICT (tenant_id, hash, action) DO NOTHING` is equally deliberate: DO UPDATE
     /// would reset the drain's backoff and un-park entries a human parked.
     #[tokio::test]
     async fn blob_reap_statement_is_stable() {
@@ -4888,7 +4888,7 @@ mod tests {
          ), queued AS (
              INSERT INTO storage.pending_actions (hash, action, object, size_bytes)
              SELECT hash, 'deletion', 'blob', size FROM reaped
-             ON CONFLICT (hash, action) DO NOTHING
+             ON CONFLICT (tenant_id, hash, action) DO NOTHING
          )
          SELECT hash, size FROM reaped"#;
         assert_eq!(sql, expected, "blob reap statement changed:\n{sql}");
@@ -5444,7 +5444,7 @@ mod rechunk_integration_tests {
         sqlx::query(
             "INSERT INTO storage.blobs (hash, size, ref_count, content_type)
              VALUES ($1, $2, $3, 'application/octet-stream')
-             ON CONFLICT (hash) DO UPDATE SET ref_count = storage.blobs.ref_count + $3",
+             ON CONFLICT (tenant_id, hash) DO UPDATE SET ref_count = storage.blobs.ref_count + $3",
         )
         .bind(&hash)
         .bind(data.len() as i64)

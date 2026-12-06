@@ -79,6 +79,13 @@ struct JwtClaims {
     /// genuinely narrowed credential pays for the string.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// The tenant the token was minted for — the tenant of the hostname
+    /// the login happened on. Absent means the default tenant, so every
+    /// token minted before tenancy existed, and every token of a
+    /// single-tenant server, keeps its meaning. A token is accepted only on
+    /// a request for the same tenant; see `docs/architecture/multi-tenancy.md`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tid: Option<String>,
 }
 
 /// RFC 9449 §5 confirmation-key wrapper. Only the `jkt` member is
@@ -119,6 +126,14 @@ impl From<JwtClaims> for TokenClaims {
             dpop_jkt: claims.cnf.map(|c| c.jkt),
             sid,
             scope: claims.scope,
+            // A present-but-unparseable `tid` must not read as the default
+            // tenant: it maps to the nil tenant, which no request runs for.
+            tenant_id: match claims.tid.as_deref() {
+                None => crate::domain::entities::tenant::DEFAULT_TENANT_ID,
+                Some(t) => crate::domain::entities::tenant::TenantId(
+                    uuid::Uuid::parse_str(t).unwrap_or_else(|_| uuid::Uuid::nil()),
+                ),
+            },
         }
     }
 }
@@ -239,6 +254,22 @@ impl TokenServicePort for JwtTokenService {
     ) -> Result<String, DomainError> {
         let now = Utc::now().timestamp();
 
+        // The tenant is the request's, never an argument: a login on one
+        // tenant's hostname can only mint for that tenant. Multi-tenant
+        // mode refuses to mint outside a tenant scope rather than issue a
+        // token that would read as the default tenant's.
+        let tid = match crate::common::tenant_context::current() {
+            Some(t) if t.is_default() => None,
+            Some(t) => Some(t.to_string()),
+            None => {
+                return Err(DomainError::new(
+                    ErrorKind::InternalError,
+                    "TokenService",
+                    "refusing to mint a token outside a tenant scope",
+                ));
+            }
+        };
+
         // Log information for debugging
         tracing::debug!(
             "Generating token for user: {}, id: {}, role: {}",
@@ -263,6 +294,7 @@ impl TokenServicePort for JwtTokenService {
             // `None` and the claim is skipped entirely, so the common
             // token stays the size it was.
             scope: scope.map(std::string::ToString::to_string),
+            tid,
         };
 
         // Log JWT claims for debugging
@@ -284,6 +316,46 @@ impl TokenServicePort for JwtTokenService {
     }
 
     fn validate_token(&self, token: &str) -> Result<Arc<TokenClaims>, DomainError> {
+        let claims = self.verify_cached(token)?;
+        // Every door that accepts a token (Bearer, cookie, refresh, DAV,
+        // WebSocket, admin) goes through here, so the tenant binding is
+        // enforced once for all of them. Checked after the cache, so a
+        // cached token is re-checked against each request's tenant.
+        if !crate::common::tenant_context::admits(claims.tenant_id) {
+            tracing::info!(
+                target: "audit",
+                event = "tenancy.cross_tenant_rejected",
+                reason = "token_of_other_tenant",
+                caller_id = %claims.sub_id,
+                token_tenant = %claims.tenant_id,
+                "👮🏻‍♂️ token minted for another tenant presented — rejected",
+            );
+            return Err(DomainError::new(
+                ErrorKind::AccessDenied,
+                "TokenService",
+                "Invalid token: wrong tenant",
+            ));
+        }
+        Ok(claims)
+    }
+
+    fn generate_refresh_token(&self) -> String {
+        Uuid::new_v4().to_string()
+    }
+
+    fn refresh_token_expiry_secs(&self) -> i64 {
+        self.refresh_token_expiry
+    }
+
+    fn refresh_token_expiry_days(&self) -> i64 {
+        self.refresh_token_expiry / (24 * 3600)
+    }
+}
+
+impl JwtTokenService {
+    /// Signature and expiry check, behind the validation cache. Tenant
+    /// binding is checked by the caller, [`TokenServicePort::validate_token`].
+    fn verify_cached(&self, token: &str) -> Result<Arc<TokenClaims>, DomainError> {
         // ── 1. Fast-path: check the validation cache ─────────────
         let key = Self::token_hash(token);
 
@@ -328,18 +400,6 @@ impl TokenServicePort for JwtTokenService {
         }
 
         Ok(claims)
-    }
-
-    fn generate_refresh_token(&self) -> String {
-        Uuid::new_v4().to_string()
-    }
-
-    fn refresh_token_expiry_secs(&self) -> i64 {
-        self.refresh_token_expiry
-    }
-
-    fn refresh_token_expiry_days(&self) -> i64 {
-        self.refresh_token_expiry / (24 * 3600)
     }
 }
 

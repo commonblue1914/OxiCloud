@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Multi-tenant M1 gate: two tenants on one server, end to end.
+#
+#   tests/multitenant/run.sh
+#
+# Creates a FRESH database owned by a migration role, connects the server
+# as a separate runtime role (non-owner, no BYPASSRLS, not superuser),
+# starts it in multi-tenant mode on a temporary storage directory, and
+# runs the Hurl scenarios in order, with the database and on-disk checks
+# that Hurl cannot express between them. Synthetic data only; everything
+# it creates is dropped or deleted on the next run.
+#
+# Needs: a built `target/debug/oxicloud` (cargo build --features dev),
+# hurl, psql, and a PostgreSQL 15+ superuser connection to create the
+# roles and the database:
+#   OXI_MT_PG_ADMIN_URL   default postgres://oxicloud_test:oxicloud_test@127.0.0.1:5433/postgres
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+ADMIN_URL="${OXI_MT_PG_ADMIN_URL:-postgres://oxicloud_test:oxicloud_test@127.0.0.1:5433/postgres}"
+PG_HOSTPORT="$(echo "$ADMIN_URL" | sed -E 's#^postgres(ql)?://[^@]*@([^/]+)/.*#\2#')"
+DB=oxi_mt_gate
+PORT="${OXI_MT_PORT:-8193}"
+WORK="${OXI_MT_WORK:-/var/tmp/oxi-mt-gate}"
+BIN="$ROOT/target/debug/oxicloud"
+BASE="http://127.0.0.1:$PORT"
+VARS=(--variable "base_url=$BASE" --variable platform_host=platform.test
+      --variable a_host=a.test --variable b_host=b.test)
+
+admin_sql() { psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -qAt "$@"; }
+db_sql() { psql "${ADMIN_URL%/*}/$DB" -v ON_ERROR_STOP=1 -qAt "$@"; }
+
+echo "── fresh database, roles and storage"
+admin_sql <<SQL
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '$DB';
+DROP DATABASE IF EXISTS $DB;
+DO \$\$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oxi_mt_owner') THEN
+    CREATE ROLE oxi_mt_owner LOGIN PASSWORD 'oxi_mt_owner';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'oxi_mt_app') THEN
+    CREATE ROLE oxi_mt_app LOGIN PASSWORD 'oxi_mt_app';
+  END IF;
+END \$\$;
+CREATE DATABASE $DB OWNER oxi_mt_owner;
+SQL
+rm -rf "$WORK" && mkdir -p "$WORK/storage"
+
+echo "── start server (multi-tenant, runtime role oxi_mt_app)"
+env -i PATH="$PATH" HOME="$HOME" \
+  OXICLOUD_MULTI_TENANT=true \
+  OXICLOUD_DEFAULT_TENANT_HOSTNAMES=platform.test \
+  OXICLOUD_DB_CONNECTION_STRING="postgres://oxi_mt_app:oxi_mt_app@$PG_HOSTPORT/$DB" \
+  OXICLOUD_DB_MIGRATION_CONNECTION_STRING="postgres://oxi_mt_owner:oxi_mt_owner@$PG_HOSTPORT/$DB" \
+  OXICLOUD_STORAGE_PATH="$WORK/storage" \
+  OXICLOUD_JWT_SECRET=test-secret-do-not-use-in-prod-minimum-32-chars \
+  OXICLOUD_SERVER_PORT="$PORT" \
+  OXICLOUD_ENABLE_AUTH=true OXICLOUD_ENABLE_TRASH=true \
+  OXICLOUD_RATE_LIMIT_LOGIN_MAX=1000 OXICLOUD_RATE_LIMIT_REFRESH_MAX=1000 \
+  RUST_LOG="warn,audit=info" \
+  "$BIN" >"$WORK/server.log" 2>&1 &
+SERVER_PID=$!
+trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+for _ in $(seq 1 90); do
+  curl -sf -o /dev/null -H "Host: platform.test" "$BASE/api/config" && break
+  kill -0 $SERVER_PID 2>/dev/null || { echo "server exited:"; tail -40 "$WORK/server.log"; exit 1; }
+  sleep 1
+done
+
+cd "$HERE"
+echo "── 10 two tenants: upload, list, share, download, isolation, disabled surfaces"
+hurl --test "${VARS[@]}" 10_two_tenants.hurl
+
+echo "── cookie door: A's session cookie on B's hostname"
+A_COOKIE=$(curl -sf -o /dev/null -c - -X POST "$BASE/api/auth/login" -H "Host: a.test" \
+  -H 'Content-Type: application/json' -d '{"username":"owner","password":"OwnerPasswordA1!"}' \
+  | awk '$6 == "oxicloud_access" {print $7}')
+test -n "$A_COOKIE"
+code_on() { curl -s -o /dev/null -w '%{http_code}' -H "Host: $1" -H "Cookie: oxicloud_access=$A_COOKIE" "$BASE/api/auth/me"; }
+test "$(code_on a.test)" = 200   # control: the cookie works where it was issued
+test "$(code_on b.test)" = 401
+test "$(code_on platform.test)" = 401
+echo "   ok: 200 on a.test, 401 on b.test and platform.test"
+
+TENANT_A=$(db_sql -c "SELECT id FROM auth.tenants WHERE slug = 'tenant-a'")
+TENANT_B=$(db_sql -c "SELECT id FROM auth.tenants WHERE slug = 'tenant-b'")
+VARS+=(--variable "tenant_a_id=$TENANT_A" --variable "tenant_b_id=$TENANT_B")
+SAME_HASH=$(b3sum --no-names "$HERE/fixtures/same.txt")
+
+echo "── storage: identical content is one blob per tenant, in separate namespaces"
+db_sql -c "SELECT count(*) FROM storage.blobs WHERE hash = '$SAME_HASH'" | grep -qx 2
+for t in "$TENANT_A" "$TENANT_B"; do
+  test -f "$WORK/storage/.tenants/$t/.blobs/${SAME_HASH:0:2}/$SAME_HASH.blob"
+done
+test ! -e "$WORK/storage/.blobs/${SAME_HASH:0:2}/$SAME_HASH.blob"
+echo "   ok: $SAME_HASH stored once in each tenant namespace, not in the default one"
+
+echo "── 15 A's cleanup leaves B intact"
+hurl --test "${VARS[@]}" 15_cleanup.hurl
+# The blob GC keeps unreferenced content for a 1 h grace (TOCTOU guard
+# against a concurrent upload of the same bytes), and it works in two
+# passes: the first reaps the unreferenced manifest, which orphans the
+# blob; the second reaps the orphaned blob. Age only tenant A's rows for
+# this hash past the grace before each pass, then run the real job.
+A_BLOB="$WORK/storage/.tenants/$TENANT_A/.blobs/${SAME_HASH:0:2}/$SAME_HASH.blob"
+for pass in 1 2; do
+  db_sql <<SQL
+UPDATE storage.chunk_manifests SET referenced_at = now() - interval '2 hours'
+ WHERE tenant_id = '$TENANT_A' AND file_hash = '$SAME_HASH' AND ref_count = 0;
+UPDATE storage.blobs SET orphaned_at = now() - interval '2 hours'
+ WHERE tenant_id = '$TENANT_A' AND hash = '$SAME_HASH' AND ref_count = 0;
+SQL
+  hurl --test "${VARS[@]}" 16_gc.hurl
+  for _ in $(seq 1 20); do   # the trigger returns before the run ends
+    if [ "$pass" = 1 ]; then
+      [ "$(db_sql -c "SELECT count(*) FROM storage.chunk_manifests
+                      WHERE tenant_id = '$TENANT_A' AND file_hash = '$SAME_HASH'")" = 0 ] && break
+    else
+      [ "$(db_sql -c "SELECT count(*) FROM storage.blobs
+                      WHERE tenant_id = '$TENANT_A' AND hash = '$SAME_HASH'")" = 0 ] && break
+    fi
+    sleep 0.5
+  done
+done
+# GC only records the unlink intent (storage.pending_actions, per tenant);
+# backend_reclaim performs it.
+db_sql -c "SELECT count(*) FROM storage.pending_actions
+           WHERE tenant_id = '$TENANT_A' AND hash = '$SAME_HASH'" | grep -qx 1
+db_sql -c "SELECT count(*) FROM storage.pending_actions WHERE tenant_id = '$TENANT_B'" | grep -qx 0
+hurl --test "${VARS[@]}" 17_reclaim.hurl
+for _ in $(seq 1 20); do [ -e "$A_BLOB" ] || break; sleep 0.5; done
+test ! -e "$WORK/storage/.tenants/$TENANT_A/.blobs/${SAME_HASH:0:2}/$SAME_HASH.blob"
+test -f "$WORK/storage/.tenants/$TENANT_B/.blobs/${SAME_HASH:0:2}/$SAME_HASH.blob"
+test "$(b3sum --no-names "$WORK/storage/.tenants/$TENANT_B/.blobs/${SAME_HASH:0:2}/$SAME_HASH.blob")" = "$SAME_HASH"
+echo "   ok: A's blob file is gone, B's is present and verifies"
+
+echo "── 20 revocation of each credential type"
+hurl --test "${VARS[@]}" 20_revocation.hurl
+
+echo "── 30 suspended membership"
+ALICE_ACCESS=$(curl -sf -X POST "$BASE/api/auth/login" -H "Host: a.test" \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"AlicePassword1!"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+curl -sf -o /dev/null -H "Host: a.test" -H "Authorization: Bearer $ALICE_ACCESS" "$BASE/api/auth/me"
+db_sql -c "UPDATE auth.tenant_memberships SET state = 'suspended'
+           WHERE tenant_id = '$TENANT_A'
+             AND user_id = (SELECT id FROM auth.users WHERE username = 'alice' AND tenant_id = '$TENANT_A')"
+hurl --test "${VARS[@]}" --variable "alice_access=$ALICE_ACCESS" 30_membership.hurl
+
+echo "── server log: no panics, no blob access without a tenant"
+! grep -E "panicked|blob_access_without_tenant" "$WORK/server.log"
+echo "PASS: multi-tenant gate scenarios"

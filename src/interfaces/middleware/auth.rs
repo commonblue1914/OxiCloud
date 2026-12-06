@@ -417,12 +417,16 @@ pub async fn auth_middleware(
     // A malformed, expired or foreign-signed ring is simply absent — the
     // caller cannot act on the distinction, and an unreadable cookie must
     // never break an otherwise valid user request.
-    if let Some(ring) = request
-        .headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(share_ring::extract_from_cookie_header)
-        .and_then(|jwt| share_ring::verify(&state.core.config.auth.jwt_secret, jwt))
+    //
+    // Not in multi-tenant mode: public links are off there, and a ring is
+    // signed with the instance-wide secret, so it names no tenant.
+    if !crate::common::tenant_context::is_multi_tenant()
+        && let Some(ring) = request
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(share_ring::extract_from_cookie_header)
+            .and_then(|jwt| share_ring::verify(&state.core.config.auth.jwt_secret, jwt))
     {
         request.extensions_mut().insert(ShareRing(ring));
     }
@@ -544,6 +548,23 @@ pub async fn auth_middleware(
         }
 
         // ── 2. Try Basic Auth with App Passwords ─────────────────
+        //
+        // Not in multi-tenant mode. Its verification cache is keyed by the
+        // credential alone, and the clients that use it (WebDAV, CalDAV,
+        // CardDAV, Nextcloud) are switched off there anyway. Refused with
+        // an audit line rather than ignored, so a client sees why.
+        if header_value.starts_with("Basic ") && crate::common::tenant_context::is_multi_tenant() {
+            tracing::info!(
+                target: "audit",
+                event = "auth.login_rejected",
+                reason = "basic_auth_disabled_multi_tenant",
+                origin = "app_password",
+                "👮🏻‍♂️ Basic (app-password) authentication refused in multi-tenant mode",
+            );
+            return Err(AuthError::InvalidToken(
+                "App passwords are not available on this server".to_string(),
+            ));
+        }
         if let Some(basic_encoded) = header_value.strip_prefix("Basic ") {
             let basic_encoded = basic_encoded.trim();
             if !basic_encoded.is_empty() {

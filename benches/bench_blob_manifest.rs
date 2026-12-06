@@ -52,7 +52,7 @@ async fn seed(pool: &PgPool, n_chunks: usize) {
         "INSERT INTO storage.chunk_manifests
              (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count)
          VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (file_hash) DO UPDATE
+         ON CONFLICT (tenant_id, file_hash) DO UPDATE
              SET chunk_hashes = $2, chunk_sizes = $3, total_size = $4, chunk_count = $5",
     )
     .bind(FILE_HASH)

@@ -231,7 +231,7 @@ impl MediaMetadataService {
     }
 
     pub fn spawn_extraction_background(service: Arc<Self>, source_hash: String, mime_type: String) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             tracing::info!(
                 "📷 Extracting capture metadata for content: {}",
                 source_hash
@@ -253,7 +253,7 @@ impl MediaMetadataService {
         source_hash: String,
         mime_type: String,
     ) {
-        tokio::spawn(async move {
+        crate::common::tenant_context::spawn(async move {
             tracing::info!("📷 Updating capture metadata for content: {}", source_hash);
             let _ = service.delete_metadata_for_content(&source_hash).await;
             if let Err(e) = service.extract_and_save(&source_hash, &mime_type).await {

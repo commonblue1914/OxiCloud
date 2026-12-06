@@ -1156,7 +1156,7 @@ mod integration_tests {
             "INSERT INTO storage.chunk_manifests
                  (file_hash, chunk_hashes, chunk_sizes, total_size, chunk_count, ref_count)
              VALUES ($1, ARRAY[$1], ARRAY[1::BIGINT], 1, 1, 1)
-             ON CONFLICT (file_hash) DO UPDATE SET ref_count = 1",
+             ON CONFLICT (tenant_id, file_hash) DO UPDATE SET ref_count = 1",
         )
         .bind(&artifact)
         .execute(pool)
@@ -1170,7 +1170,7 @@ mod integration_tests {
         sqlx::query(
             "INSERT INTO storage.blobs (hash, size, ref_count)
              VALUES ($1, 1, 1)
-             ON CONFLICT (hash) DO UPDATE SET ref_count = 1, orphaned_at = NULL",
+             ON CONFLICT (tenant_id, hash) DO UPDATE SET ref_count = 1, orphaned_at = NULL",
         )
         .bind(&artifact)
         .execute(pool)
@@ -1181,7 +1181,7 @@ mod integration_tests {
             "INSERT INTO storage.content_derived_blobs
                  (source_hash, kind, variant, blob_hash, content_type)
              VALUES ($1, 'thumbnail', 'integration', $2, 'image/webp')
-             ON CONFLICT (source_hash, kind, variant)
+             ON CONFLICT (tenant_id, source_hash, kind, variant)
                  DO UPDATE SET blob_hash = EXCLUDED.blob_hash",
         )
         .bind(&source)
@@ -1209,7 +1209,7 @@ mod integration_tests {
         sqlx::query(
             "INSERT INTO audio.content_metadata (source_hash, title, duration_secs)
              VALUES ($1, 'orphan', 0)
-             ON CONFLICT (source_hash) DO NOTHING",
+             ON CONFLICT (tenant_id, source_hash) DO NOTHING",
         )
         .bind(&source)
         .execute(pool)
@@ -1219,7 +1219,7 @@ mod integration_tests {
         sqlx::query(
             "INSERT INTO storage.content_metadata (source_hash, created_at)
              VALUES ($1, TIMESTAMPTZ '2019-07-14 10:30:00+00')
-             ON CONFLICT (source_hash) DO NOTHING",
+             ON CONFLICT (tenant_id, source_hash) DO NOTHING",
         )
         .bind(&source)
         .execute(pool)

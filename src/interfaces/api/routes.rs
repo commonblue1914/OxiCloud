@@ -998,6 +998,21 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         ]),
     );
 
+    // Platform tenant management (multi-tenant deployments). Owner role
+    // and admin scope on the whole subtree; the multi-tenant layer further
+    // admits it only on the default (platform) tenant's hostnames, and the
+    // service re-checks that. See `docs/architecture/multi-tenancy.md`.
+    let platform_router =
+        crate::interfaces::api::handlers::platform_tenant_handler::platform_tenant_routes()
+            .with_state(app_state.clone());
+    router = router.nest(
+        "/platform",
+        platform_router.policy([
+            Condition::role(MinRole::Owner),
+            Condition::scope_by_verb(Scope::Admin),
+        ]),
+    );
+
     // ReBAC subject-group management. All mutating routes are admin-gated;
     // /api/groups/search is authenticated-only so the share dialog can list
     // groups as recipients.

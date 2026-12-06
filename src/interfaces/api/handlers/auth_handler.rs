@@ -903,7 +903,7 @@ pub async fn change_password(
                 .to_string();
                 let invite = invite_svc.clone();
                 let auth = auth_service.auth_application_service.clone();
-                tokio::spawn(async move {
+                crate::common::tenant_context::spawn(async move {
                     // Refetch the user entity fresh — the change we
                     // just made rewrote the row (password_hash), and
                     // the notification method reads `is_active` +

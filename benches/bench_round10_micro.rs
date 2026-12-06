@@ -159,6 +159,7 @@ fn section_identity(iters: u64) {
         dpop_jkt: None,
         sid: None,
         scope: None,
+        tenant_id: oxicloud::domain::entities::tenant::DEFAULT_TENANT_ID,
     });
 
     let (bn, ba) = measure("BEFORE String clones + role to_string", iters, || {

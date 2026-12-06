@@ -18,6 +18,7 @@ pub mod session;
 pub mod share;
 pub mod subject_group;
 pub mod sync_token;
+pub mod tenant;
 pub mod trashed_item;
 pub mod user;
 

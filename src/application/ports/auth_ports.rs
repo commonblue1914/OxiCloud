@@ -90,6 +90,10 @@ pub struct TokenClaims {
     /// its token was issued keeps the wider set until the token expires,
     /// which is the same trade `role` already makes.
     pub scope: Option<String>,
+    /// The tenant the token was minted for (`tid` claim; absent = the
+    /// default tenant). `validate_token` accepts the token only on a
+    /// request for this tenant.
+    pub tenant_id: crate::domain::entities::tenant::TenantId,
 }
 
 /// Port for JWT token operations.

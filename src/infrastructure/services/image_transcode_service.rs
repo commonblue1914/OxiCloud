@@ -606,7 +606,7 @@ impl ImageTranscodeService {
                 // expires.
                 None => {
                     let marker = self.get_skip_marker_path(file_id, target_format);
-                    tokio::spawn(async move {
+                    crate::common::tenant_context::spawn(async move {
                         if let Some(parent) = marker.parent() {
                             let _ = fs::create_dir_all(parent).await;
                         }
@@ -674,7 +674,7 @@ impl ImageTranscodeService {
             None => {
                 let cache_path_clone = cache_path.clone();
                 let transcoded_for_disk = transcoded_bytes.clone();
-                tokio::spawn(async move {
+                crate::common::tenant_context::spawn(async move {
                     if let Some(parent) = cache_path_clone.parent() {
                         let _ = fs::create_dir_all(parent).await;
                     }

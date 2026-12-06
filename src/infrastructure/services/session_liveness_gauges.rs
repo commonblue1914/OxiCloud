@@ -55,7 +55,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(30);
 /// scrape after boot returns real values instead of the recorder's
 /// zero-initialised default.
 pub fn spawn(maintenance_pool: Arc<PgPool>) {
-    tokio::spawn(async move {
+    // Platform sweep: the gauges count sessions of every tenant.
+    tokio::spawn(crate::common::tenant_context::platform_scope(async move {
         // Immediate first tick — a scraper hitting `/metrics` in
         // the first 30 s otherwise sees `oxicloud_sessions_online
         // 0` even on a busy server. Warmup query is cheap.
@@ -83,7 +84,7 @@ pub fn spawn(maintenance_pool: Arc<PgPool>) {
                 );
             }
         }
-    });
+    }));
     tracing::info!(
         target: "oxicloud::sessions",
         poll_interval_secs = POLL_INTERVAL.as_secs(),

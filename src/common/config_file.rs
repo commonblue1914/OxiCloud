@@ -81,8 +81,11 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("server", "OXICLOUD_TRUST_PROXY_HEADERS"),
     ("server", "OXICLOUD_WEBDAV_DRIVE_LISTING_PREFIX"),
     ("server", "OXICLOUD_WORKER_THREADS"),
+    ("server", "OXICLOUD_MULTI_TENANT"),
+    ("server", "OXICLOUD_DEFAULT_TENANT_HOSTNAMES"),
     // ── [database] ─────────────────────────────────────────────────────────
     ("database", "OXICLOUD_DB_CONNECTION_STRING"),
+    ("database", "OXICLOUD_DB_MIGRATION_CONNECTION_STRING"),
     ("database", "OXICLOUD_DB_MAINTENANCE_MAX_CONNECTIONS"),
     ("database", "OXICLOUD_DB_MAINTENANCE_MIN_CONNECTIONS"),
     ("database", "OXICLOUD_DB_MAX_CONNECTIONS"),

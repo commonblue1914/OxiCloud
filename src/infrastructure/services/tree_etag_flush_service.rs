@@ -78,7 +78,8 @@ impl TreeEtagFlushService {
             "Starting tree-ETag flush job (every {}ms, batch {})",
             interval_ms, DRAIN_BATCH
         );
-        tokio::spawn(async move {
+        // Platform sweep: the dirty queue holds folders of every tenant.
+        tokio::spawn(crate::common::tenant_context::platform_scope(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_millis(interval_ms));
             // If a flush overruns the interval, fire the next one a full
             // interval later instead of bursting to catch up.
@@ -98,7 +99,7 @@ impl TreeEtagFlushService {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Drain the dirty queue and bump the ancestor closure. Returns

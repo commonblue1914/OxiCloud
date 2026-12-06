@@ -2137,6 +2137,13 @@ impl AuthApplicationService {
         // fields are private so that `check_account_admission` stays the
         // only way to make one of these.
         let admitted_via = admitted.origin();
+        // The account's membership in the request's tenant must be active.
+        // Here rather than in `check_account_admission` because it needs
+        // the database, and every session-minting door passes through this
+        // method (refresh checks it separately — it rotates rather than
+        // mints).
+        self.check_tenant_membership(admitted.user_id(), admitted_via)
+            .await?;
         // Success paths stay out of the audit channel (every login would
         // flood it); a debug line is enough to answer "which door minted
         // this session?" when tracing one.
@@ -2951,6 +2958,8 @@ impl AuthApplicationService {
         // new session row, so it needs the proof `Session::new` demands.
         // A refresh is a re-admission, not a formality.
         let admitted = admit(user, self.require_verified_email, "refresh")?;
+        self.check_tenant_membership(admitted.user_id(), "refresh")
+            .await?;
         let user = admitted.user();
 
         // Rotate the session first so the new row's id is available
@@ -3968,11 +3977,46 @@ impl AuthApplicationService {
         }
     }
 
+    /// Refuse a session for an account whose membership in the request's
+    /// tenant is not active (or which belongs to another tenant, which
+    /// `get_user_flags` reports as absent). Reads the same cached flags as
+    /// every authenticated request.
+    pub async fn check_tenant_membership(
+        &self,
+        user_id: Uuid,
+        origin: &'static str,
+    ) -> Result<(), DomainError> {
+        let flags = self.get_user_flags(user_id).await?;
+        if flags.membership_active {
+            return Ok(());
+        }
+        tracing::info!(
+            target: "audit",
+            event = "auth.login_rejected",
+            reason = "membership_inactive",
+            origin = origin,
+            user_id = %user_id,
+            tenant_id = %flags.tenant_id,
+            "🔐 login rejected: membership in this tenant is suspended",
+        );
+        Err(DomainError::new(
+            ErrorKind::AccountDeactivated,
+            "Auth",
+            "Account deactivated",
+        ))
+    }
+
     pub async fn get_user_flags(&self, user_id: Uuid) -> Result<UserFlags, DomainError> {
         // Single-flight: concurrent misses for the same user coalesce
         // into ONE storage lookup; errors are never cached (same herd
         // shape ROUND3 fixed for basic-auth, minus the Argon2 cost).
-        self.user_flags_cache
+        //
+        // The cache is keyed by user id alone and a hit does not pass
+        // through row-level security, so the tenant is checked on the way
+        // OUT: an account of another tenant reads as absent, exactly as
+        // the row-level-security-filtered miss would.
+        let flags = self
+            .user_flags_cache
             .try_get_with(user_id, async {
                 Ok::<_, DomainError>(self.user_storage.get_user_flags(user_id).await?)
             })
@@ -3982,7 +4026,19 @@ impl AuthApplicationService {
             // preserving the kind / entity / message.
             .map_err(|shared: std::sync::Arc<DomainError>| {
                 DomainError::new(shared.kind, shared.entity_type, shared.message.clone())
-            })
+            })?;
+        if !crate::common::tenant_context::admits(flags.tenant_id) {
+            tracing::info!(
+                target: "audit",
+                event = "tenancy.cross_tenant_rejected",
+                reason = "user_of_other_tenant",
+                caller_id = %user_id,
+                user_tenant = %flags.tenant_id,
+                "👮🏻‍♂️ account belongs to another tenant than the request — treated as absent",
+            );
+            return Err(DomainError::not_found("User", user_id.to_string()));
+        }
+        Ok(flags)
     }
 
     /// Apply a profile update on behalf of the calling user (PR 24).

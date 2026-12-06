@@ -8,6 +8,7 @@ pub mod migration_progress;
 pub mod mime_detect;
 pub mod runtime;
 pub mod spec_tag;
+pub mod tenant_context;
 // Tier-1 posture pin for the native-only TLS strategy. The file carries
 // no runtime code — only `#[cfg(test)]` modules — but it must be in the
 // module tree for `cargo test` to pick it up. Hidden behind `cfg(test)`

@@ -349,6 +349,20 @@ fn decide_live_role(
     token: PresentedToken,
 ) -> LiveRole {
     match flags {
+        // The account belongs to another tenant than the one this request
+        // was addressed to. `get_user_flags` already turns that into
+        // `NotFound`; this arm is the second lock, for a flags value that
+        // reached here some other way.
+        Ok(flags) if !crate::common::tenant_context::admits(flags.tenant_id) => {
+            audit_token_revoked(user_id, "foreign_tenant");
+            LiveRole::Revoked
+        }
+        // The account's membership in its tenant is suspended: no session
+        // of it may act there, though the account itself stays active.
+        Ok(flags) if flags.active && !flags.membership_active => {
+            audit_token_revoked(user_id, "membership_inactive");
+            LiveRole::Revoked
+        }
         // Both revocation forms answer HERE, as `Revoked`, rather than
         // through a mechanism of their own — every caller already handles
         // that variant, so neither needed new plumbing at five call
@@ -567,6 +581,8 @@ mod tests {
             force_password_change: false,
             sessions_valid_from: None,
             revoked_session_ids: [].into(),
+            tenant_id: crate::domain::entities::tenant::DEFAULT_TENANT_ID,
+            membership_active: true,
         }
     }
 

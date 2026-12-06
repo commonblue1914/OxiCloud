@@ -103,6 +103,7 @@ pub async fn verify_all_usernames_lowercase(pool: &PgPool) -> Result<UsernameCas
                  FROM auth.users u2
                 WHERE u2.active = true
                   AND u2.id <> u.id
+                  AND u2.tenant_id = u.tenant_id
                   AND LOWER(u2.username) = LOWER(u.username)
            )
          ORDER BY LOWER(u.username)
@@ -120,18 +121,18 @@ pub async fn verify_all_usernames_lowercase(pool: &PgPool) -> Result<UsernameCas
     let collision_rows = sqlx::query(
         r#"
         WITH colliding_lowers AS (
-            SELECT LOWER(username) AS canonical
+            SELECT tenant_id, LOWER(username) AS canonical
               FROM auth.users
              WHERE active = true
-             GROUP BY LOWER(username)
+             GROUP BY tenant_id, LOWER(username)
             HAVING COUNT(*) > 1
                AND SUM(CASE WHEN username <> LOWER(username) THEN 1 ELSE 0 END) >= 1
         )
         SELECT id, username, last_login_at, LOWER(username) AS canonical
           FROM auth.users
          WHERE active = true
-           AND LOWER(username) IN (SELECT canonical FROM colliding_lowers)
-         ORDER BY LOWER(username),
+           AND (tenant_id, LOWER(username)) IN (SELECT tenant_id, canonical FROM colliding_lowers)
+         ORDER BY tenant_id, LOWER(username),
                   (last_login_at IS NULL),
                   last_login_at DESC NULLS LAST,
                   created_at ASC

@@ -490,7 +490,36 @@ impl AppServiceFactory {
                 blob_backend,
             ),
         );
-        let blob_backend: Arc<dyn BlobStorageBackend> = blob_backend_hot_swap.clone();
+        let mut blob_backend: Arc<dyn BlobStorageBackend> = blob_backend_hot_swap.clone();
+
+        // Multi-tenant mode: one blob namespace per tenant, outermost, so
+        // every consumer below (BlobHandler, consistency, cleanup) is routed
+        // by the calling task's tenant. Local storage only, unencrypted, in
+        // M1: a non-default tenant's namespace is a plain local directory,
+        // and placing it beside an encrypted or remote default would quietly
+        // give that tenant weaker storage than the operator configured.
+        // `local_blob_path` is `None` under the encryption decorator and on
+        // remote backends, so one probe answers both.
+        if crate::common::tenant_context::is_multi_tenant() {
+            let probe = "0".repeat(64);
+            if blob_backend.backend_type() != "local"
+                || blob_backend.local_blob_path(&probe).is_none()
+            {
+                return Err(DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "Tenancy",
+                    "multi-tenant mode requires the local storage backend without blob \
+                     encryption in this release",
+                ));
+            }
+            blob_backend = Arc::new(
+                crate::infrastructure::services::tenant_routed_blob_backend::TenantRoutedBlobBackend::new(
+                    blob_backend,
+                    &self.storage_path,
+                ),
+            );
+            tracing::info!("multi-tenant blob routing enabled (one namespace per tenant)");
+        }
 
         // Blob lifecycle — thumbnail disk-file cleanup when blob ref_count hits zero.
         // ThumbnailService (not ThumbnailRefreshHook) is used here to avoid a circular
@@ -2169,6 +2198,13 @@ impl AppServiceFactory {
         let bus_for_jobs: Arc<dyn crate::application::ports::message_bus_ports::MessageBus> =
             bus.clone();
         core.job_registry.set_message_bus(bus_for_jobs);
+        if crate::common::tenant_context::is_multi_tenant() {
+            core.job_registry.set_tenant_directory(Arc::new(
+                crate::infrastructure::repositories::pg::tenant_pg_repository::TenantPgRepository::new(
+                    pool.clone(),
+                ),
+            ));
+        }
         core.job_registry
             .set_backend_write_gate(backend_write_gate.clone());
 
@@ -2871,6 +2907,11 @@ impl AppServiceFactory {
             mount_router,
             bus,
             rt_ticket_store,
+            tenant_directory: Arc::new(
+                crate::infrastructure::repositories::pg::tenant_pg_repository::TenantPgRepository::new(
+                    pool.clone(),
+                ),
+            ),
             active_ws_sessions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             auth_service: auth_services,
             opaque_service,
@@ -4421,6 +4462,11 @@ pub struct AppState {
     /// DPoP-signed request, receives an opaque one-shot token, and
     /// hands it to the WS upgrade via subprotocol. Always populated;
     /// see `rt_ticket_store` module doc.
+    /// Registered tenants and their hostnames. Read per request by the
+    /// multi-tenant layer (`interfaces::middleware::tenant`); changed only
+    /// through `TenantAdminService`.
+    pub tenant_directory:
+        Arc<dyn crate::application::ports::tenant_ports::TenantDirectoryPort>,
     pub rt_ticket_store: Arc<
         crate::infrastructure::services::rt_ticket_store::RtTicketStore,
     >,

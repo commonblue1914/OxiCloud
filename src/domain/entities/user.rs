@@ -348,6 +348,17 @@ pub struct UserFlags {
     ///
     /// Carrying it is why `UserFlags` is no longer `Copy`.
     pub revoked_session_ids: std::sync::Arc<[uuid::Uuid]>,
+    /// The tenant the account belongs to (`auth.users.tenant_id`).
+    ///
+    /// These flags are cached by user id alone, and a cache read does not
+    /// pass through row-level security, so the reader compares this with
+    /// the request's tenant: a token minted on one tenant's hostname must
+    /// not authenticate on another's. See `docs/architecture/multi-tenancy.md`.
+    pub tenant_id: crate::domain::entities::tenant::TenantId,
+    /// Whether the account's membership in [`Self::tenant_id`] is active.
+    /// Suspending a membership revokes the account's sessions in that
+    /// tenant without deactivating the account itself.
+    pub membership_active: bool,
 }
 
 #[derive(Debug, Clone)]

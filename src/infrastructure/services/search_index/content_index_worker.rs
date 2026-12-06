@@ -170,7 +170,8 @@ impl ContentIndexWorker {
     /// (index version marker), so discarding here loses nothing.
     pub fn start_drain_only_janitor(maintenance_pool: Arc<PgPool>) {
         info!("Content search disabled — starting queue janitor (discard-only)");
-        tokio::spawn(async move {
+        // Platform sweep: the queue holds rows of every tenant.
+        tokio::spawn(crate::common::tenant_context::platform_scope(async move {
             let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -182,7 +183,7 @@ impl ContentIndexWorker {
                     error!("Content-search queue janitor failed: {e}");
                 }
             }
-        });
+        }));
     }
 
     /// Startup housekeeping: drop extraction rows from other extractor
@@ -402,7 +403,7 @@ impl ContentIndexWorker {
         if let Err(e) = sqlx::query(
             "INSERT INTO storage.blob_extracted_text (blob_hash, text, status, extractor)
              VALUES ($1, $2, $3, $4)
-             ON CONFLICT (blob_hash) DO NOTHING",
+             ON CONFLICT (tenant_id, blob_hash) DO NOTHING",
         )
         .bind(blob_hash)
         .bind(text)
