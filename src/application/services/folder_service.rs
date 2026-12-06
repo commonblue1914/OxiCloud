@@ -3158,8 +3158,7 @@ mod cascade_hook_integration_tests {
     use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
     use crate::infrastructure::services::blob_handler::BlobHandler;
     use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
-    use sqlx::Row;
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -3216,22 +3215,7 @@ mod cascade_hook_integration_tests {
     /// Personal drive every internal user gets post-D0 (provisioned by
     /// `PersonalDriveLifecycleHook`).
     async fn seed_user(pool: &sqlx::PgPool) -> (Uuid, Uuid, Uuid) {
-        sqlx::query(
-            "SELECT u.id AS user_id, d.id AS drive_id, d.root_folder_id
-               FROM auth.users u
-               JOIN storage.drives d ON d.default_for_user = u.id
-              LIMIT 1",
-        )
-        .fetch_one(pool)
-        .await
-        .map(|r| {
-            (
-                r.get::<Uuid, _>("user_id"),
-                r.get::<Uuid, _>("drive_id"),
-                r.get::<Uuid, _>("root_folder_id"),
-            )
-        })
-        .expect("auth.users + storage.drives must be seeded (init-test-schema.sh)")
+        seeded_drive(pool).await
     }
 
     /// Build a real `PgAclEngine` against the test pool so

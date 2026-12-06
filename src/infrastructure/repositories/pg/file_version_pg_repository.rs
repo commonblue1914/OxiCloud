@@ -54,6 +54,43 @@ fn db_err(op: &str, e: sqlx::Error) -> DomainError {
     DomainError::internal_error("FileVersions", format!("{op}: {e}"))
 }
 
+/// Charge `delta` bytes of version history to `drive_id` (and its personal
+/// owner), then prune the oldest versions while the drive cap or the
+/// owner's envelope is exceeded — `storage.file_versions_settle` — and
+/// audit what was pruned.
+///
+/// Called by a save that kept a version (`delta` = its bytes), and with
+/// `delta = 0` by the usage-delta hooks once a write has taken a drive or
+/// an envelope over: the gates admit a write that fits beside current
+/// content, and history gives way here, after the bytes have landed.
+///
+/// Best-effort like every usage delta: the counters are a cache the
+/// `usage_reconcile` sweep recomputes, and the hourly
+/// `file_versions_retention` job prunes the same way, so a failure is
+/// logged, never returned to a write that has already succeeded.
+pub async fn settle_versions(pool: &PgPool, drive_id: Uuid, delta: i64) {
+    match sqlx::query_scalar::<_, i64>("SELECT storage.file_versions_settle($1, $2)")
+        .bind(drive_id)
+        .bind(delta)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(pruned) if pruned > 0 => tracing::info!(
+            target: "audit",
+            event = "file_versions.pruned_for_quota",
+            drive_id = %drive_id,
+            pruned_bytes = pruned,
+            "🗂️ oldest file versions pruned to keep the drive within its quota",
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            drive_id = %drive_id,
+            delta,
+            "file version usage settle failed (usage_reconcile will correct it): {e}"
+        ),
+    }
+}
+
 pub struct FileVersionPgRepository {
     pool: Arc<PgPool>,
 }
@@ -233,6 +270,18 @@ impl FileVersionRepository for FileVersionPgRepository {
             let pruned = self.settle(drive_id, 0).await?;
             report.pruned_for_quota_bytes += pruned.max(0) as u64;
         }
+
+        // 4. Tenant quota (M2 phase B). The job runs once per tenant, in
+        //    its scope; this prunes that tenant's oldest versions while it
+        //    stores more than its quota — the catch-all for a pruning the
+        //    write path could not run, and for a quota the operator
+        //    lowered. A tenant without a quota returns 0 at once.
+        let tenant_pruned: i64 =
+            sqlx::query_scalar("SELECT storage.tenant_quota_prune(auth.current_tenant_id())")
+                .fetch_one(self.pool.as_ref())
+                .await
+                .map_err(|e| db_err("tenant quota", e))?;
+        report.pruned_for_quota_bytes += tenant_pruned.max(0) as u64;
         report.bytes_released += report.pruned_for_quota_bytes;
 
         Ok(report)

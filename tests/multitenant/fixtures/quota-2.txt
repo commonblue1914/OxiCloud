@@ -1,0 +1,1 @@
+multi-tenant quota fixture, sixty bytes in all: content two

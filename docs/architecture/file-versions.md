@@ -78,6 +78,23 @@ content.
   delta to the drive and its personal owner, then prunes oldest-first
   while a cap is exceeded. The swap calls it after a version is kept; a
   version delete calls it with a negative delta.
+- **The write gates count current content** (M2 phase B follow-up). The
+  user-envelope and drive-cap gates that every write door calls
+  (`StorageUsageService::eval_caps`) compare counters that include
+  history. When one would refuse, it asks
+  `storage.file_versions_room(drive, user, bytes)` whether the write fits
+  beside the current content (the counter less the history it covers:
+  the drive's, or that of the user's personal drives), and refuses only
+  if it does not. The gate itself deletes nothing. Once the write has
+  landed, the usage-delta hooks see the drive cap or the envelope
+  exceeded and run `file_versions_settle(drive, 0)`, the same
+  oldest-first pruning a save runs (the tenant gate works the same way).
+  So a write refused by a later gate, or failing after the gate, costs
+  no history; and a write into a drive that is not in the uploader's
+  envelope (a shared drive) prunes none of the uploader's history.
+  Before this, the rule held only after a save: a new upload, a growing
+  save, a chunked session, WebDAV or Nextcloud PUT was refused (507)
+  while history filled the quota.
 - Counters are a cache, as before: a lost settle is a bounded drift that
   `usage_reconcile` corrects, never a failed save.
 - The `file_versions_retention` job prunes again for any drive or
@@ -85,6 +102,15 @@ content.
   a file with history moved into a full drive (cross-drive moves charge
   the destination for the current content only; history follows on the
   next sweep).
+- **Tenant quota (M2 phase B):** the same rule one level up. A tenant's
+  quota counts its files plus its versions; once a write takes the tenant
+  over, its oldest versions across all of its drives are pruned
+  (`storage.tenant_quota_prune`), and the upload gate counts current
+  content only. See [Storage Quotas](storage-quotas.md#tenant-quota).
+- **Owner departure:** a handed-over drive keeps its history and moves
+  it whole; the successor's quota must hold the versions too, because
+  pruning them to make a handover fit would lose them. See
+  [Owner Departure](owner-departure.md#quota).
 
 ## Retention
 
@@ -148,5 +174,6 @@ trash) and it keeps counting, like the trashed file itself.
 | Version row written in the swap; same-content, lost CAS and policy-off keep none; per-file cap; cascade on delete | `file_blob_write_repository.rs` (`--features integration_tests`) |
 | API contract, byte-exact download, restore keeps id and grants, Read vs Update, cross-file version ids | `tests/api/file_versions.hurl` |
 | Versions count against quota and are pruned oldest-first; reconcile sweep counts history | `tests/api/file_versions_quota.hurl` |
+| The drive and user gates count current content: each write door (REST upload, content replace, REST chunked, WebDAV PUT, Nextcloud PUT, Nextcloud chunked) is admitted while history fills the quota, history gives way oldest first after it, a write current content cannot fit is still 507 and costs no history; same for a shared drive's cap | `tests/api/file_versions_quota_gates.hurl`; SQL in `version_room_integration_tests` (`storage_usage_service.rs`) |
 | Tenant isolation of history, per-tenant references | `tests/multitenant/12_versions.hurl` + checks in `tests/multitenant/run.sh` |
 | Every table tenant-scoped or a listed platform table; every FK between tenant tables carries the tenant | `tests/multi_tenant_db_isolation.rs` § 8–9 |

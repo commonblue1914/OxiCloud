@@ -3320,6 +3320,61 @@ export type GroupMemberDto = {
 };
 
 /**
+ * A personal drive a handover moved.
+ */
+export type HandedOverDriveDto = {
+    /**
+     * Bytes moved with it (files, trash and versions).
+     */
+    bytes: number;
+    /**
+     * Unchanged, as are the ids of everything in it.
+     */
+    drive_id: string;
+    /**
+     * Its name now: "<user>'s files" for the user's own drive; a drive
+     * handed to them earlier keeps its name unless the successor already
+     * has one like it.
+     */
+    name: string;
+    /**
+     * Its name before the handover.
+     */
+    previous_name: string;
+};
+
+/**
+ * What a handover did.
+ */
+export type HandoverDto = {
+    /**
+     * Bytes moved from the user's quota to the successor's, all drives.
+     */
+    bytes: number;
+    /**
+     * The personal drives now owned by the successor, the user's own
+     * first.
+     */
+    drives: Array<HandedOverDriveDto>;
+    /**
+     * Shared drives the successor became an owner of.
+     */
+    shared_drive_ids: Array<string>;
+    successor_id: string;
+    user_id: string;
+};
+
+/**
+ * Body of `POST /api/admin/users/{id}/handover`.
+ */
+export type HandoverRequestDto = {
+    /**
+     * Who receives the drives. Default: the admin calling.
+     */
+    successor_id?: string | null;
+};
+
+/**
  * Request body for the batch hash-ownership check (`POST /api/dedup/check-batch`).
  */
 export type HashBatchRequest = {
@@ -6125,6 +6180,17 @@ export type SessionsPageDto = {
 };
 
 /**
+ * Set or lift a tenant's storage quota.
+ */
+export type SetTenantQuotaDto = {
+    /**
+     * Bytes the tenant may store, files plus versions. `null` or `0`
+     * lifts the quota (unlimited); a negative number is refused.
+     */
+    quota_bytes?: number | null;
+};
+
+/**
  * DTO for the one-time initial admin setup endpoint (`/api/setup`).
  * Available only when the system is not yet initialized (no admin exists).
  */
@@ -6547,6 +6613,35 @@ export type TenantDto = {
      * `active` or `suspended`.
      */
     state: string;
+};
+
+/**
+ * What a tenant stores against its quota.
+ */
+export type TenantStorageDto = {
+    /**
+     * What can still be uploaded before the quota refuses. `null` when
+     * unlimited.
+     */
+    available_bytes?: number | null;
+    /**
+     * `used_bytes - version_bytes` — what new uploads are checked against.
+     */
+    current_bytes: number;
+    /**
+     * `null` = unlimited.
+     */
+    quota_bytes?: number | null;
+    tenant_id: string;
+    /**
+     * Every file (trashed included) plus every version.
+     */
+    used_bytes: number;
+    /**
+     * The versions' share of `used_bytes`. Versions only occupy free
+     * space: the oldest are pruned to make room for new content.
+     */
+    version_bytes: number;
 };
 
 export type ThemeDiagnosticDto = {
@@ -6976,6 +7071,12 @@ export type UpdateShareDto = {
  */
 export type UpdateUserActiveDto = {
     active: boolean;
+    /**
+     * On deactivation only: who gets custody of the user's files
+     * (default: the admin calling). See
+     * `docs/architecture/owner-departure.md`.
+     */
+    successor_id?: string | null;
 };
 
 /**
@@ -9504,6 +9605,33 @@ export type AcquireBackendWriteLockResponses = {
 
 export type AcquireBackendWriteLockResponse = AcquireBackendWriteLockResponses[keyof AcquireBackendWriteLockResponses];
 
+export type GetOwnTenantStorageData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/admin/tenant/storage';
+};
+
+export type GetOwnTenantStorageErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type GetOwnTenantStorageResponses = {
+    /**
+     * This tenant's quota and what it stores
+     */
+    200: TenantStorageDto;
+};
+
+export type GetOwnTenantStorageResponse = GetOwnTenantStorageResponses[keyof GetOwnTenantStorageResponses];
+
 export type TransferOwnershipData = {
     body: TransferOwnershipDto;
     path?: never;
@@ -9622,13 +9750,20 @@ export type DeleteUserData = {
          */
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * Who takes over the user's personal drives and the shared drives
+         * they alone owned. Default: the admin deleting them. Must be an
+         * active, internal user of the same organization.
+         */
+        successor_id?: string;
+    };
     url: '/api/admin/users/{id}';
 };
 
 export type DeleteUserErrors = {
     /**
-     * Cannot delete own account
+     * Cannot delete own account, or not a valid successor
      */
     400: ApiErrorBody;
     /**
@@ -9639,13 +9774,17 @@ export type DeleteUserErrors = {
      * Admin required
      */
     403: ApiErrorBody;
+    /**
+     * The successor's quota cannot hold the user's files; nothing changed
+     */
+    507: ApiErrorBody;
 };
 
 export type DeleteUserError = DeleteUserErrors[keyof DeleteUserErrors];
 
 export type DeleteUserResponses = {
     /**
-     * User deleted
+     * User deleted; their personal drives are now extra drives of the successor
      */
     200: {
         [key: string]: unknown;
@@ -9706,7 +9845,7 @@ export type UpdateUserActiveData = {
 
 export type UpdateUserActiveErrors = {
     /**
-     * Cannot deactivate own account
+     * Cannot deactivate own account, or not a valid successor
      */
     400: ApiErrorBody;
     /**
@@ -9731,6 +9870,52 @@ export type UpdateUserActiveResponses = {
 };
 
 export type UpdateUserActiveResponse = UpdateUserActiveResponses[keyof UpdateUserActiveResponses];
+
+export type HandOverUserFilesData = {
+    body: HandoverRequestDto;
+    path: {
+        /**
+         * User UUID (must be deactivated)
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/admin/users/{id}/handover';
+};
+
+export type HandOverUserFilesErrors = {
+    /**
+     * Not a valid successor (unknown, deactivated, external, or the user themself)
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller does not outrank the user
+     */
+    403: ApiErrorBody;
+    /**
+     * No such user
+     */
+    404: ApiErrorBody;
+    /**
+     * The user is still active, or has no personal drive
+     */
+    409: ApiErrorBody;
+    /**
+     * The successor's quota cannot hold the drives; nothing changed
+     */
+    507: ApiErrorBody;
+};
+
+export type HandOverUserFilesError = HandOverUserFilesErrors[keyof HandOverUserFilesErrors];
+
+export type HandOverUserFilesResponses = {
+    /**
+     * The personal drives are now extra drives of the successor
+     */
+    200: HandoverDto;
+};
+
+export type HandOverUserFilesResponse = HandOverUserFilesResponses[keyof HandOverUserFilesResponses];
 
 export type ResetUserPasswordData = {
     body: AdminResetPasswordDto;
@@ -15044,6 +15229,70 @@ export type ActivateTenantResponses = {
 };
 
 export type ActivateTenantResponse = ActivateTenantResponses[keyof ActivateTenantResponses];
+
+export type SetTenantQuotaData = {
+    body: SetTenantQuotaDto;
+    path: {
+        /**
+         * Tenant UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/platform/tenants/{id}/quota';
+};
+
+export type SetTenantQuotaErrors = {
+    /**
+     * Negative quota
+     */
+    400: ApiErrorBody;
+    /**
+     * No such tenant, or not the platform tenant
+     */
+    404: ApiErrorBody;
+};
+
+export type SetTenantQuotaError = SetTenantQuotaErrors[keyof SetTenantQuotaErrors];
+
+export type SetTenantQuotaResponses = {
+    /**
+     * Quota set; the tenant's oldest versions were pruned if it no longer fit
+     */
+    200: TenantStorageDto;
+};
+
+export type SetTenantQuotaResponse = SetTenantQuotaResponses[keyof SetTenantQuotaResponses];
+
+export type GetTenantStorageData = {
+    body?: never;
+    path: {
+        /**
+         * Tenant UUID
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/platform/tenants/{id}/storage';
+};
+
+export type GetTenantStorageErrors = {
+    /**
+     * No such tenant, or not the platform tenant
+     */
+    404: ApiErrorBody;
+};
+
+export type GetTenantStorageError = GetTenantStorageErrors[keyof GetTenantStorageErrors];
+
+export type GetTenantStorageResponses = {
+    /**
+     * The tenant's quota and what it stores
+     */
+    200: TenantStorageDto;
+};
+
+export type GetTenantStorageResponse = GetTenantStorageResponses[keyof GetTenantStorageResponses];
 
 export type SuspendTenantData = {
     body?: never;

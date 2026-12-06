@@ -536,30 +536,20 @@ impl FileBlobWriteRepository {
 
     /// Charge `delta` bytes of version history to `drive_id` (and its
     /// personal owner), then prune the oldest versions if a cap is now
-    /// exceeded — `storage.file_versions_settle`. Best-effort like every
-    /// other usage delta: the counters are a cache the `usage_reconcile`
-    /// sweep recomputes, so a failure here is a bounded drift, never a
-    /// failed write.
+    /// exceeded — [`super::file_version_pg_repository::settle_versions`].
+    /// Best-effort like every other usage delta: the counters are a cache
+    /// the `usage_reconcile` sweep recomputes, so a failure here is a
+    /// bounded drift, never a failed write.
     async fn settle_version_bytes(&self, drive_id: Uuid, delta: i64) {
-        match sqlx::query_scalar::<_, i64>("SELECT storage.file_versions_settle($1, $2)")
-            .bind(drive_id)
-            .bind(delta)
-            .fetch_one(self.pool.as_ref())
-            .await
-        {
-            Ok(pruned) if pruned > 0 => tracing::info!(
-                target: "audit",
-                event = "file_versions.pruned_for_quota",
-                drive_id = %drive_id,
-                pruned_bytes = pruned,
-                "🗂️ oldest file versions pruned to keep the drive within its quota",
-            ),
-            Ok(_) => {}
-            Err(e) => tracing::warn!(
-                drive_id = %drive_id,
-                delta,
-                "file version usage settle failed (usage_reconcile will correct it): {e}"
-            ),
+        super::file_version_pg_repository::settle_versions(self.pool.as_ref(), drive_id, delta)
+            .await;
+        // A kept version adds bytes to the tenant too; if that took it
+        // over its storage quota (M2 phase B), its oldest versions go.
+        // A separate statement, after the settle committed, so the settle
+        // never holds the tenant row while pruning reaches other drives.
+        if delta > 0 {
+            super::tenant_quota_pg_repository::prune_tenant_of_drive(self.pool.as_ref(), drive_id)
+                .await;
         }
     }
 
@@ -1765,7 +1755,7 @@ impl FileWritePort for FileBlobWriteRepository {
 #[cfg(all(test, feature = "integration_tests"))]
 mod content_provenance_tests {
     use super::*;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use chrono::{DateTime, Duration, Utc};
     use sqlx::postgres::PgPoolOptions;
 
@@ -1832,15 +1822,8 @@ mod content_provenance_tests {
 
     /// A drive root to hang fixtures off, borrowed from the seeded instance.
     async fn seeded_root(pool: &PgPool) -> (Uuid, Uuid) {
-        sqlx::query_as(
-            "SELECT d.root_folder_id, d.id
-               FROM storage.drives d
-              WHERE d.root_folder_id IS NOT NULL
-              LIMIT 1",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("storage.drives must be seeded (tests/common/init-test-schema.sh)")
+        let (_, drive, root) = seeded_drive(pool).await;
+        (root, drive)
     }
 
     /// A throw-away internal user. Two of these is what makes "the copier,

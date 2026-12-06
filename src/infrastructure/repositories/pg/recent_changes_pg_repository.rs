@@ -457,7 +457,7 @@ fn row_from(r: sqlx::postgres::PgRow) -> Result<FileChangeRow, DomainError> {
 #[cfg(all(test, feature = "integration_tests"))]
 mod recent_changes_read_tests {
     use super::*;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use chrono::{Duration, SubsecRound};
     use sqlx::postgres::PgPoolOptions;
 
@@ -514,15 +514,7 @@ mod recent_changes_read_tests {
 
             // A drive root to hang fixtures off, borrowed from the seeded
             // instance — these fixture users own no drive of their own.
-            let (root, drive): (Uuid, Uuid) = sqlx::query_as(
-                "SELECT d.root_folder_id, d.id
-                   FROM storage.drives d
-                  WHERE d.root_folder_id IS NOT NULL
-                  LIMIT 1",
-            )
-            .fetch_one(&pool)
-            .await
-            .expect("storage.drives must be seeded (tests/common/init-test-schema.sh)");
+            let (_, drive, root) = seeded_drive(&pool).await;
 
             Fx {
                 pool: Arc::new(pool),

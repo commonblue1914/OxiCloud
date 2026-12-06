@@ -224,8 +224,11 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
             return true;
         }
         // A tenant's own administrators manage their own accounts and
-        // sessions. Everything else under /api/admin is instance-wide.
-        return under("/api/admin/users") || under("/api/admin/sessions");
+        // sessions, and read their tenant's storage against its quota
+        // (M2 phase B). Everything else under /api/admin is instance-wide.
+        return under("/api/admin/users")
+            || under("/api/admin/sessions")
+            || under("/api/admin/tenant");
     }
 
     const ALLOWED: &[&str] = &[
@@ -379,6 +382,24 @@ mod tests {
         assert!(multi_tenant_route_allowed(
             &Method::DELETE,
             "/api/admin/sessions/1",
+            other()
+        ));
+        // M2 phase B: a tenant admin reads their own tenant's storage,
+        // and hands a departing user's files over (under /users).
+        assert!(multi_tenant_route_allowed(
+            &Method::GET,
+            "/api/admin/tenant/storage",
+            other()
+        ));
+        assert!(multi_tenant_route_allowed(
+            &Method::POST,
+            "/api/admin/users/1/handover",
+            other()
+        ));
+        // The prefix is a path segment, not a string prefix.
+        assert!(!multi_tenant_route_allowed(
+            &Method::GET,
+            "/api/admin/tenants",
             other()
         ));
     }

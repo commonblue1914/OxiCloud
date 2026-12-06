@@ -8,8 +8,12 @@
 #      → same blob, two distinct file records, ref_count == 2
 #   3. GET /api/admin/dedup/check/{hash} → assert ref_count == 2
 #   4. Overwrite file B via WebDAV PUT with different content
-#      → file B now references a new blob; original ref_count drops
-#   5. GET /api/admin/dedup/check/{hash} → assert ref_count == 1
+#      → file B now references a new blob, and its old content is kept
+#        as a file version, which holds its own reference
+#        (docs/architecture/file-versions.md)
+#   5. GET /api/admin/dedup/check/{hash} → assert ref_count == 2
+#      (file A + B's version)
+#   6. Delete B's version → assert ref_count == 1
 #
 # BLAKE3 hash of dedup-test.jpg (== dedup-test-2.jpg — same content):
 #   cde1ca663a2e62e0dadb41c3194e11ecb7d971d84c7451db17063b55c09e8066
@@ -182,7 +186,8 @@ RC=$(jq -r '.ref_count' <<< "$RESP")
 pass "ref_count == 2: both files reference the same blob"
 
 # ── Step 5: Overwrite file B with different content ───────────────────────────
-# swap_blob_hash calls remove_reference on the old hash → manifest ref_count 2→1
+# swap_blob_hash moves B's reference on the old hash to the version row it
+# keeps (file versions, M2 phase A), so the old hash stays at ref_count 2.
 
 echo "  step 5: PUT $FILE_B (oxicloud-logo.jpg, new content)..."
 STATUS=$(webdav_put "$FILE_B" "$FIXTURE_OTHER" "image/jpeg")
@@ -208,15 +213,38 @@ FILE_B_HASH_AFTER=$(jq -r --arg n "$FILE_B" '.[] | select(.name == $n) | .conten
     || fail "File B has empty content_hash after overwrite — server didn't compute a new blob"
 pass "post-overwrite: A still on $BLOB_HASH, B flipped to $FILE_B_HASH_AFTER"
 
-# ── Step 6: Dedup check → ref_count == 1 ─────────────────────────────────────
-# File B now references a different blob; file A still holds the original.
+# ── Step 6: Dedup check → ref_count == 2 (file A + B's version) ─────────────
+# File B now references a different blob. Its old content is kept as a
+# version, and a version holds a reference exactly like a file row: the
+# swap hands B's reference over to the version instead of releasing it.
+# This expected 1 before file versions existed; with versions on (the
+# default) a 1 here would mean the version lost its reference and the
+# blob could be reaped under it.
 
 echo "  step 6: GET /api/admin/dedup/check/$BLOB_HASH..."
 RESP=$(dedup_check "$BLOB_HASH")
 RC=$(jq -r '.ref_count' <<< "$RESP")
 
+[[ "$RC" == "2" ]] \
+    || fail "dedup/check: expected ref_count=2 after overwriting file B (file A + B's kept version), got $RC (full response: $RESP)"
+pass "ref_count == 2: file A and B's kept version reference the original blob"
+
+# ── Step 7: Delete B's version → ref_count == 1 ──────────────────────────────
+# Deleting the version gives its reference back; file A still holds one.
+
+echo "  step 7: delete B's version, then GET /api/admin/dedup/check/$BLOB_HASH..."
+FILE_B_ID=$(jq -r --arg n "$FILE_B" 'first(.[] | select(.name == $n) | .id) // empty' <<< "$REFRESHED")
+[[ -n "$FILE_B_ID" ]] || fail "Could not resolve file B's id"
+VERSION_ID=$(rest_get "/api/files/$FILE_B_ID/versions" \
+    | jq -r --arg h "$BLOB_HASH" 'first(.[] | select(.content_hash == $h) | .id) // empty')
+[[ -n "$VERSION_ID" ]] || fail "File B has no version holding $BLOB_HASH"
+ST=$(rest_delete "/api/files/$FILE_B_ID/versions/$VERSION_ID")
+[[ "$ST" == "204" || "$ST" == "200" ]] || fail "DELETE version expected 204, got $ST"
+
+RESP=$(dedup_check "$BLOB_HASH")
+RC=$(jq -r '.ref_count' <<< "$RESP")
 [[ "$RC" == "1" ]] \
-    || fail "dedup/check: expected ref_count=1 after overwriting file B, got $RC (full response: $RESP)"
+    || fail "dedup/check: expected ref_count=1 after deleting B's version, got $RC (full response: $RESP)"
 pass "ref_count == 1: only file A still references the original blob"
 
 # ── cleanup ───────────────────────────────────────────────────────────────────

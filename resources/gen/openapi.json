@@ -4529,6 +4529,45 @@
         }
       }
     },
+    "/api/admin/tenant/storage": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "get_own_tenant_storage",
+        "responses": {
+          "200": {
+            "description": "This tenant's quota and what it stores",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantStorageDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      }
+    },
     "/api/admin/transfer-ownership": {
       "post": {
         "tags": [
@@ -4851,11 +4890,21 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "successor_id",
+            "in": "query",
+            "description": "Who takes over the user's personal drives and the shared drives\nthey alone owned. Default: the admin deleting them. Must be an\nactive, internal user of the same organization.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "User deleted",
+            "description": "User deleted; their personal drives are now extra drives of the successor",
             "content": {
               "application/json": {
                 "schema": {
@@ -4865,7 +4914,7 @@
             }
           },
           "400": {
-            "description": "Cannot delete own account",
+            "description": "Cannot delete own account, or not a valid successor",
             "content": {
               "application/json": {
                 "schema": {
@@ -4886,6 +4935,16 @@
           },
           "403": {
             "description": "Admin required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "The successor's quota cannot hold the user's files; nothing changed",
             "content": {
               "application/json": {
                 "schema": {
@@ -4950,7 +5009,7 @@
             }
           },
           "400": {
-            "description": "Cannot deactivate own account",
+            "description": "Cannot deactivate own account, or not a valid successor",
             "content": {
               "application/json": {
                 "schema": {
@@ -4971,6 +5030,110 @@
           },
           "403": {
             "description": "Admin required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
+    "/api/admin/users/{id}/handover": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "hand_over_user_files",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User UUID (must be deactivated)",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandoverRequestDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The personal drives are now extra drives of the successor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HandoverDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a valid successor (unknown, deactivated, external, or the user themself)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller does not outrank the user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The user is still active, or has no personal drive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "The successor's quota cannot hold the drives; nothing changed",
             "content": {
               "application/json": {
                 "schema": {
@@ -15432,6 +15595,134 @@
         }
       }
     },
+    "/api/platform/tenants/{id}/quota": {
+      "put": {
+        "tags": [
+          "platform"
+        ],
+        "description": "Requires the SERVER OWNER — stricter than admin. An administrator is refused.",
+        "operationId": "set_tenant_quota",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Tenant UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetTenantQuotaDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Quota set; the tenant's oldest versions were pruned if it no longer fit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantStorageDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Negative quota",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such tenant, or not the platform tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "owner",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
+    "/api/platform/tenants/{id}/storage": {
+      "get": {
+        "tags": [
+          "platform"
+        ],
+        "description": "Requires the SERVER OWNER — stricter than admin. An administrator is refused.",
+        "operationId": "get_tenant_storage",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Tenant UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tenant's quota and what it stores",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantStorageDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such tenant, or not the platform tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "owner",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      }
+    },
     "/api/platform/tenants/{id}/suspend": {
       "post": {
         "tags": [
@@ -22945,6 +23236,88 @@
           }
         ]
       },
+      "HandedOverDriveDto": {
+        "type": "object",
+        "description": "A personal drive a handover moved.",
+        "required": [
+          "drive_id",
+          "name",
+          "previous_name",
+          "bytes"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes moved with it (files, trash and versions)."
+          },
+          "drive_id": {
+            "type": "string",
+            "description": "Unchanged, as are the ids of everything in it."
+          },
+          "name": {
+            "type": "string",
+            "description": "Its name now: \"<user>'s files\" for the user's own drive; a drive\nhanded to them earlier keeps its name unless the successor already\nhas one like it."
+          },
+          "previous_name": {
+            "type": "string",
+            "description": "Its name before the handover."
+          }
+        }
+      },
+      "HandoverDto": {
+        "type": "object",
+        "description": "What a handover did.",
+        "required": [
+          "user_id",
+          "successor_id",
+          "drives",
+          "bytes",
+          "shared_drive_ids"
+        ],
+        "properties": {
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes moved from the user's quota to the successor's, all drives."
+          },
+          "drives": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HandedOverDriveDto"
+            },
+            "description": "The personal drives now owned by the successor, the user's own\nfirst."
+          },
+          "shared_drive_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Shared drives the successor became an owner of."
+          },
+          "successor_id": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "string"
+          }
+        }
+      },
+      "HandoverRequestDto": {
+        "type": "object",
+        "description": "Body of `POST /api/admin/users/{id}/handover`.",
+        "properties": {
+          "successor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who receives the drives. Default: the admin calling."
+          }
+        },
+        "additionalProperties": false
+      },
       "HashBatchRequest": {
         "type": "object",
         "description": "Request body for the batch hash-ownership check (`POST /api/dedup/check-batch`).",
@@ -26471,6 +26844,21 @@
           }
         }
       },
+      "SetTenantQuotaDto": {
+        "type": "object",
+        "description": "Set or lift a tenant's storage quota.",
+        "properties": {
+          "quota_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes the tenant may store, files plus versions. `null` or `0`\nlifts the quota (unlimited); a negative number is refused."
+          }
+        },
+        "additionalProperties": false
+      },
       "SetupAdminDto": {
         "type": "object",
         "description": "DTO for the one-time initial admin setup endpoint (`/api/setup`).\nAvailable only when the system is not yet initialized (no admin exists).",
@@ -27072,6 +27460,52 @@
           "state": {
             "type": "string",
             "description": "`active` or `suspended`."
+          }
+        }
+      },
+      "TenantStorageDto": {
+        "type": "object",
+        "description": "What a tenant stores against its quota.",
+        "required": [
+          "tenant_id",
+          "used_bytes",
+          "version_bytes",
+          "current_bytes"
+        ],
+        "properties": {
+          "available_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "What can still be uploaded before the quota refuses. `null` when\nunlimited."
+          },
+          "current_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "`used_bytes - version_bytes` — what new uploads are checked against."
+          },
+          "quota_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`null` = unlimited."
+          },
+          "tenant_id": {
+            "type": "string"
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Every file (trashed included) plus every version."
+          },
+          "version_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The versions' share of `used_bytes`. Versions only occupy free\nspace: the oldest are pruned to make room for new content."
           }
         }
       },
@@ -27725,6 +28159,14 @@
         "properties": {
           "active": {
             "type": "boolean"
+          },
+          "successor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "On deactivation only: who gets custody of the user's files\n(default: the admin calling). See\n`docs/architecture/owner-departure.md`."
           }
         }
       },

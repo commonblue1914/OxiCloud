@@ -21,6 +21,7 @@ pub mod name_conflict_pg;
 mod nextcloud_object_id_repository;
 mod notification_pg_repository;
 mod opaque_pg_repository;
+pub mod owner_departure_pg_repository;
 pub mod pg_error;
 pub mod playlist_pg_repository;
 mod recent_changes_pg_repository;
@@ -30,6 +31,7 @@ mod settings_pg_repository;
 mod share_pg_repository;
 mod subject_group_pg_repository;
 pub mod tenant_pg_repository;
+pub mod tenant_quota_pg_repository;
 pub(crate) mod transaction_utils;
 mod user_pg_repository;
 

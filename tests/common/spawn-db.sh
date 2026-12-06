@@ -90,11 +90,22 @@ create_azurite_container() {
   # fixed positions.
   sts="PUT\n\n\n\n\n\n\n\n\n\n\n\nx-ms-date:${date_hdr}\nx-ms-version:${ver}\n/${acc}/${acc}/${cont}\nrestype:container"
   sig=$(printf '%b' "$sts" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:${hexkey}" -binary | base64)
-  code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
-    -H "x-ms-date: ${date_hdr}" \
-    -H "x-ms-version: ${ver}" \
-    -H "Authorization: SharedKey ${acc}:${sig}" \
-    "http://127.0.0.1:10000/${acc}/${cont}?restype=container" 2>/dev/null)
+  # Retry until Azurite answers HTTP at all. An open port is not a ready
+  # emulator: Docker Desktop's port proxy accepts the connection while the
+  # container is still starting, and curl then fails with a receive error
+  # (exit 56) — which `set -e` turned into a failed setup. Each attempt
+  # re-signs with the same Date header; Azurite accepts a request up to
+  # 15 minutes old, far longer than this loop runs.
+  local attempt
+  for attempt in $(seq 1 60); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+      -H "x-ms-date: ${date_hdr}" \
+      -H "x-ms-version: ${ver}" \
+      -H "Authorization: SharedKey ${acc}:${sig}" \
+      "http://127.0.0.1:10000/${acc}/${cont}?restype=container" 2>/dev/null) || code=000
+    [[ "$code" != 000 ]] && break
+    sleep 0.5
+  done
   case "$code" in
     201) echo "[setup] Azurite container '${cont}' created." ;;
     409) echo "[setup] Azurite container '${cont}' already exists." ;;

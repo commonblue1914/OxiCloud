@@ -42,10 +42,64 @@ The dashboard also exposes aggregate quota stats such as:
 
 Old versions of a file count against the same quota as the file: a
 drive's usage is its files **plus their versions**
-(`storage.drive_stored_bytes`). When a save would push a drive or a
-user's envelope over its limit, the oldest versions are pruned first,
-so a save is never refused because of history alone. See
+(`storage.drive_stored_bytes`). The drive and user gates count current
+content: a write is refused only if it would not fit beside the
+current content, and once it lands over the limit the oldest versions
+are pruned. So a write is never refused because of history alone, at
+any of the three levels (drive, user, tenant). See
 [File Versions](file-versions.md#quota).
+
+## Tenant Quota
+
+A tenant (an organisation in [multi-tenant mode](multi-tenancy.md); a
+single-tenant install is the default tenant) may have a storage quota
+on top of the drive and user quotas. M2 phase B of the multi-tenant fork;
+migration `20261208000000_tenant_quotas.sql`.
+
+- **What it counts:** everything the tenant stores — current file
+  content (trashed included, as the other quotas count it) plus file
+  versions. `auth.tenants.storage_quota_bytes`, NULL = unlimited.
+- **Who sets it:** the platform operator,
+  `PUT /api/platform/tenants/{id}/quota` (`{"quota_bytes": n}`; `0` or
+  `null` lifts it, negative is 400, unknown fields 422, unknown tenant
+  404). Read with `GET /api/platform/tenants/{id}/storage`. Both are the
+  platform's: Owner role, default tenant's hostnames only.
+- **Who sees it:** the tenant's own administrators,
+  `GET /api/admin/tenant/storage` — quota, used, version and current
+  bytes, and what is still available. Plain users get 403.
+- **The gate counts current content only** (`used - version bytes`), on
+  every door the user and drive gates already guard (upload, chunked,
+  delta and by-hash uploads, growth on save, copy, trash restore): the
+  tenant columns ride on the same single query, so no extra round trip.
+  Checked last, so a refusal names the narrowest limit. Refused writes
+  get 507 `QuotaExceeded` ("Your organization's storage quota is full" —
+  no figures, the totals are the organisation's) and audit
+  `tenancy.quota_exceeded`, reason `tenant_quota`.
+- **History gives way, as for the other quotas:** once a write lands and
+  the tenant stores more than its quota, `storage.tenant_quota_prune`
+  deletes the tenant's **oldest versions across all its drives** until it
+  fits (audit `tenancy.versions_pruned_for_quota`). It runs after an
+  upload's usage delta, after a kept version settles, in the hourly
+  `file_versions_retention` job and when the quota is set. It never
+  deletes a file or current content, so a save is never refused because
+  of history alone.
+- **Cost when unused: nothing.** The counters live in
+  `storage.tenant_usage` (tenant-scoped, RLS), which has a row **only
+  while the tenant has a quota**. Statement triggers on `storage.drives`
+  and `storage.file_versions` adjust it once per statement; for a tenant
+  without a row they match nothing. The counters are a cache:
+  `usage_reconcile` recomputes them (`storage.tenant_usage_recompute`).
+- **Lock order:** drive rows, then the tenant row, then user rows — the
+  order every usage write takes. Two prunes of one tenant are serialised
+  by an advisory lock.
+
+Moving a user's drives to a successor when the user leaves
+([Owner Departure](owner-departure.md)) moves bytes between two users'
+envelopes inside the tenant, so the tenant total does not change.
+
+The drive and user gates follow the same rule: they count current
+content too, and history gives way after the write
+([File Versions](file-versions.md#quota)).
 
 ## Deduplication Interaction
 

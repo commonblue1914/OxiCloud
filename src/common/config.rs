@@ -6000,6 +6000,17 @@ pub fn default_config() -> AppConfig {
     AppConfig::default()
 }
 
+/// The one lock for every test in this file that sets or reads process
+/// env through the loaders. Each env-touching test module used to keep
+/// its own `ENV_GUARD`, which serialised it only against itself: the
+/// storage-entry parser tests set `OXICLOUD_STORAGE_local_main_ENCRYPTION_KEY`
+/// to a short key while a `db_connection_string_env_fallback_tests` case
+/// ran `AppConfig::from_env()`, which parses the storage entries too and
+/// panicked on that key. Flaky by scheduling: adding unrelated tests to
+/// the lib made it fail two runs out of three.
+#[cfg(test)]
+static TEST_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6482,9 +6493,8 @@ mod tests {
     // any post-test cleanup — safer against a panic mid-test.
     mod storage_entry_parser {
         use super::*;
-        use std::sync::Mutex;
 
-        static ENV_GUARD: Mutex<()> = Mutex::new(());
+        use crate::common::config::TEST_ENV_GUARD as ENV_GUARD;
 
         /// Every env var the parser reads. Wiped before each test so
         /// leftover state from another test (or from the developer's
@@ -7198,10 +7208,8 @@ mod db_connection_string_env_fallback_tests {
     //! `integration_tests`) and `just test` still cover them, and no
     //! other test in that build reads `DATABASE_URL`.
     use super::AppConfig;
+    use super::TEST_ENV_GUARD as ENV_GUARD;
     use std::env;
-    use std::sync::Mutex;
-
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
 
     const PRIMARY_KEY: &str = "OXICLOUD_DB_CONNECTION_STRING";
     const FALLBACK_KEY: &str = "DATABASE_URL";

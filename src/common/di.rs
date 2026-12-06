@@ -3146,6 +3146,27 @@ impl AppServiceFactory {
             }
         }
 
+        // Owner departure (M2 phase B): what happens to a user's files
+        // when an admin deactivates or deletes them. Wired whenever auth
+        // is — single-tenant installs included — so deleting a user never
+        // takes their files with them. Needs the ACL engine and the drive
+        // repository for the cache flush after commit, hence post-DI.
+        if let (Some(auth_svc), Some(db_pool)) =
+            (app_state.auth_service.as_ref(), app_state.db_pool.as_ref())
+        {
+            auth_svc.auth_application_service.set_owner_departure(Arc::new(
+                crate::application::services::owner_departure_service::OwnerDepartureService::new(
+                    Arc::new(
+                        crate::infrastructure::repositories::pg::owner_departure_pg_repository::OwnerDeparturePgRepository::new(
+                            db_pool.clone(),
+                            app_state.authorization.clone(),
+                            app_state.drive_repo.clone(),
+                        ),
+                    ),
+                ),
+            ));
+        }
+
         // Magic-link invite orchestrator: only when SMTP wired AND the
         // user-lifecycle dispatcher exists (i.e. auth is enabled).
         if let (Some(email_sender), Some(lifecycle)) = (

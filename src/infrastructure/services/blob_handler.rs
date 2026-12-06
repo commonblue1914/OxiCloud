@@ -5357,8 +5357,7 @@ mod rechunk_integration_tests {
     use super::*;
     use crate::infrastructure::services::encrypted_blob_backend::EncryptedBlobBackend;
     use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
-    use sqlx::Row;
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use sqlx::postgres::PgPoolOptions;
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -5379,16 +5378,8 @@ mod rechunk_integration_tests {
     /// the user-drive pair atomically so test fixtures can insert into
     /// `storage.files` with both `user_id` and `drive_id` populated.
     async fn seed_user(pool: &PgPool) -> (Uuid, Uuid) {
-        sqlx::query(
-            "SELECT u.id AS user_id, d.id AS drive_id
-               FROM auth.users u
-               JOIN storage.drives d ON d.default_for_user = u.id
-              LIMIT 1",
-        )
-        .fetch_one(pool)
-        .await
-        .map(|r| (r.get::<Uuid, _>("user_id"), r.get::<Uuid, _>("drive_id")))
-        .expect("auth.users + storage.drives must be seeded (init-test-schema.sh)")
+        let (user, drive, _) = seeded_drive(pool).await;
+        (user, drive)
     }
 
     /// Plain local backend in a fresh temp dir.
@@ -5815,8 +5806,7 @@ static GC_TEST_SERIALIZER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_ne
 mod delta_upload_integration_tests {
     use super::*;
     use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
-    use sqlx::Row;
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use sqlx::postgres::PgPoolOptions;
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -5835,16 +5825,8 @@ mod delta_upload_integration_tests {
     /// `seed_user`. Post-D0 every internal user has a default Personal
     /// drive provisioned by `PersonalDriveLifecycleHook`.
     async fn seed_user(pool: &PgPool) -> (Uuid, Uuid) {
-        sqlx::query(
-            "SELECT u.id AS user_id, d.id AS drive_id
-               FROM auth.users u
-               JOIN storage.drives d ON d.default_for_user = u.id
-              LIMIT 1",
-        )
-        .fetch_one(pool)
-        .await
-        .map(|r| (r.get::<Uuid, _>("user_id"), r.get::<Uuid, _>("drive_id")))
-        .expect("auth.users + storage.drives must be seeded (init-test-schema.sh)")
+        let (user, drive, _) = seeded_drive(pool).await;
+        (user, drive)
     }
 
     async fn local_svc(pool: &Arc<PgPool>, dir: &TempDir) -> BlobHandler {
@@ -6539,8 +6521,7 @@ mod delta_upload_integration_tests {
 mod gc_reference_authority_integration_tests {
     use super::*;
     use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
-    use sqlx::Row;
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use sqlx::postgres::PgPoolOptions;
     use tempfile::TempDir;
     use uuid::Uuid;
@@ -6556,11 +6537,7 @@ mod gc_reference_authority_integration_tests {
     }
 
     async fn seed_user(pool: &PgPool) -> Uuid {
-        sqlx::query("SELECT d.id AS drive_id FROM storage.drives d WHERE d.default_for_user IS NOT NULL LIMIT 1")
-            .fetch_one(pool)
-            .await
-            .map(|r| r.get::<Uuid, _>("drive_id"))
-            .expect("storage.drives must be seeded (init-test-schema.sh)")
+        seeded_drive(pool).await.1
     }
 
     async fn local_svc(pool: &Arc<PgPool>, dir: &TempDir) -> BlobHandler {

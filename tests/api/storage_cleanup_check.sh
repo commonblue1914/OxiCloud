@@ -90,11 +90,15 @@ log "Probe blob on disk; thumbnail served from the derived tier, no sidecar writ
 # Tests like permissions.hurl and grants.hurl create user accounts (bob,
 # dave, eve, adam, frank, …) that own their own folders/files. The probe
 # cleanup below only sees admin-owned roots, so those other users' files
-# would leak as orphan blobs on disk. Deleting the users cascades through
-# the schema (storage.folders/storage.files via ON DELETE CASCADE), which
-# fires the file-delete trigger and decrements blob ref_counts. The
-# subsequent trash-empty triggers garbage_collect() to remove the
-# now-orphaned blob files from disk.
+# would leak as orphan blobs on disk.
+#
+# Deleting a user deletes none of their files (owner departure,
+# docs/architecture/owner-departure.md): with no successor named, each
+# of their personal drives is handed to the deleting admin, renamed
+# "<user>'s files" (a completely empty one is removed instead). So after
+# this loop the admin owns every personal drive left on the instance,
+# and step 1d drains and deletes them with the shared drives. (Before
+# owner departure the delete cascaded the files away here.)
 
 # /api/admin/users returns { users: [FullUserDto…], total, limit, offset }
 # — public identity nests under `.user`; admin-visible extras
@@ -140,6 +144,27 @@ log "Deleted $OTHER_USER_COUNT non-admin user(s) created by tests."
 # Skipped: the admin's OWN default-personal drive — that's drained
 # above by the existing `/api/folders` loop.
 
+# Folderless files first. `PUT /api/files/{id}/move` still accepts
+# `folder_id: null` (permissions.hurl step 13 moves bob's file there),
+# but no listing returns such a file any more (`GET /api/files` requires
+# a folder), so the drain below, which walks each drive's root, cannot
+# see it. Before owner departure the user delete cascaded it away with
+# the drive; now it stays in the drive handed to the admin, and the
+# drive-delete guard counts it ("could not delete drive … (bob's
+# files)"). Find them in the database and delete them through the API,
+# which the admin may do: every drive holding one is the admin's by now.
+FOLDERLESS_FILE_IDS=$(docker compose -f "$COMPOSE_FILE" exec -T postgres-test \
+    psql -U oxicloud_test -d oxicloud_test -tAqc \
+    "SELECT id FROM storage.files WHERE folder_id IS NULL AND NOT is_trashed") \
+    || fail "could not list folderless files"
+while IFS= read -r file_id; do
+    [[ -z "$file_id" ]] && continue
+    HTTP_STATUS=$(curl -s -H "$AUTH" -o /tmp/del.json -w '%{http_code}' \
+                      -X DELETE "$base_url/api/files/$file_id")
+    [[ "$HTTP_STATUS" == "204" ]] \
+        || fail "could not delete folderless file $file_id: status=$HTTP_STATUS body=$(cat /tmp/del.json)"
+done <<< "$FOLDERLESS_FILE_IDS"
+
 ADMIN_DRIVE_IDS=$(curl -sf -H "$AUTH" "$base_url/api/admin/drives" \
     | jq -r --arg admin_id "$ADMIN_USER_ID" \
         '.[] | select(.default_for_user != $admin_id) | .id')
@@ -154,14 +179,25 @@ while IFS= read -r drive_id; do
     DRIVE_ROOT=$(echo "$DRIVE_META" | jq -r '.root_folder_id')
     DRIVE_NAME=$(echo "$DRIVE_META" | jq -r '.name')
 
+    DRIVE_KIND=$(echo "$DRIVE_META" | jq -r '.kind')
+
     # Grant admin Owner on the drive (admin-bypass — `caller_is_admin =
     # true` skips the `Manage` precheck so we don't need to already
     # have a role). Idempotent: if admin is already Owner, the call
     # refreshes the role.
-    curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
-        -d "{\"subject\":{\"type\":\"user\",\"id\":\"$ADMIN_USER_ID\"},\"role\":\"owner\"}" \
-        "$base_url/api/admin/drives/$drive_id/members" >/dev/null \
-        || fail "could not grant admin Owner on drive $drive_id ($DRIVE_NAME)"
+    #
+    # Shared drives only. A personal drive takes no members (D2's
+    # personal-drive guard answers 403), and every personal drive still
+    # here is already the admin's: step 1c handed it over when its user
+    # was deleted. Granting on one is what failed this script once owner
+    # departure landed ("could not grant admin Owner on drive … (adam's
+    # files)").
+    if [[ "$DRIVE_KIND" != "personal" ]]; then
+        curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
+            -d "{\"subject\":{\"type\":\"user\",\"id\":\"$ADMIN_USER_ID\"},\"role\":\"owner\"}" \
+            "$base_url/api/admin/drives/$drive_id/members" >/dev/null \
+            || fail "could not grant admin Owner on drive $drive_id ($DRIVE_NAME)"
+    fi
 
     # Now drain the drive's root through the regular user-facing
     # endpoints. Admin is Owner → Read passes.
@@ -189,9 +225,24 @@ while IFS= read -r drive_id; do
     curl -sf -X DELETE -H "$AUTH" "$base_url/api/trash/drive/$drive_id" >/dev/null \
         || fail "could not empty trash on drive $drive_id ($DRIVE_NAME)"
 
-    # Delete the drive itself via the admin-bypass DELETE.
-    curl -sf -X DELETE -H "$AUTH" "$base_url/api/admin/drives/$drive_id" >/dev/null \
-        || fail "could not delete drive $drive_id ($DRIVE_NAME)"
+    # Delete the drive itself via the admin-bypass DELETE. On a refusal,
+    # name what the drain left live before failing: the drive-delete
+    # guard counts live (untrashed) folders and files, so that list is
+    # the reason.
+    if ! curl -sf -X DELETE -H "$AUTH" "$base_url/api/admin/drives/$drive_id" >/dev/null; then
+        log "Live content left in drive $drive_id ($DRIVE_NAME):"
+        docker compose -f "$COMPOSE_FILE" exec -T postgres-test \
+          psql -U oxicloud_test -d oxicloud_test -tAqc "
+            SELECT '  folder ' || id || ' ' || path || ' parent=' || COALESCE(parent_id::text, '-')
+              FROM storage.folders
+             WHERE drive_id = '$drive_id' AND parent_id IS NOT NULL AND NOT is_trashed
+            UNION ALL
+            SELECT '  file ' || f.id || ' ' || COALESCE(fo.path, '?') || '/' || f.name
+                   || ' folder_trashed=' || COALESCE(fo.is_trashed::text, '?')
+              FROM storage.files f LEFT JOIN storage.folders fo ON fo.id = f.folder_id
+             WHERE f.drive_id = '$drive_id' AND NOT f.is_trashed" || true
+        fail "could not delete drive $drive_id ($DRIVE_NAME)"
+    fi
 
     DRAINED_DRIVES=$((DRAINED_DRIVES + 1))
 done <<< "$ADMIN_DRIVE_IDS"
