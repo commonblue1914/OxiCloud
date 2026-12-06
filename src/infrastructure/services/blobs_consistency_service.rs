@@ -1107,7 +1107,13 @@ mod tests {
                       WHERE cnt_m.file_hash = cnt_f.blob_hash
                  ))
  + (SELECT COUNT(*) FROM storage.chunk_manifests cnt_m
-                   WHERE b.hash = ANY(cnt_m.chunk_hashes)))::bigint AS actual_ref_count
+                   WHERE b.hash = ANY(cnt_m.chunk_hashes))
+ + (SELECT COUNT(*) FROM storage.file_versions cnt_v
+               WHERE cnt_v.blob_hash = b.hash
+                 AND NOT EXISTS (
+                     SELECT 1 FROM storage.chunk_manifests cnt_m
+                      WHERE cnt_m.file_hash = cnt_v.blob_hash
+                 )))::bigint AS actual_ref_count
    FROM storage.blobs b
   WHERE ($1::text IS NULL OR b.hash > $1)
   ORDER BY b.hash
@@ -1147,7 +1153,13 @@ mod tests {
                       WHERE cnt_m.file_hash = cnt_f.blob_hash
                  ))
  + (SELECT COUNT(*) FROM storage.chunk_manifests cnt_m
-                   WHERE b.hash = ANY(cnt_m.chunk_hashes)))::bigint
+                   WHERE b.hash = ANY(cnt_m.chunk_hashes))
+ + (SELECT COUNT(*) FROM storage.file_versions cnt_v
+               WHERE cnt_v.blob_hash = b.hash
+                 AND NOT EXISTS (
+                     SELECT 1 FROM storage.chunk_manifests cnt_m
+                      WHERE cnt_m.file_hash = cnt_v.blob_hash
+                 )))::bigint
           WHERE b.hash = $1
             AND b.ref_count <> ((SELECT COUNT(*) FROM storage.files cnt_f
                WHERE cnt_f.blob_hash = b.hash
@@ -1156,7 +1168,13 @@ mod tests {
                       WHERE cnt_m.file_hash = cnt_f.blob_hash
                  ))
  + (SELECT COUNT(*) FROM storage.chunk_manifests cnt_m
-                   WHERE b.hash = ANY(cnt_m.chunk_hashes)))::bigint"#;
+                   WHERE b.hash = ANY(cnt_m.chunk_hashes))
+ + (SELECT COUNT(*) FROM storage.file_versions cnt_v
+               WHERE cnt_v.blob_hash = b.hash
+                 AND NOT EXISTS (
+                     SELECT 1 FROM storage.chunk_manifests cnt_m
+                      WHERE cnt_m.file_hash = cnt_v.blob_hash
+                 )))::bigint"#;
         assert_eq!(sql, expected, "chunk repair statement changed:\n{sql}");
     }
 }

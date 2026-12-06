@@ -571,6 +571,9 @@ HURL_FILES=( \
   # principals, and a leaked user would show up in another file's
   # people-grouped listing.
   "$API_DIR/recent_changes.hurl" \
+  # Self-contained (own users, removed at the end). Multi-tenant fork M2.
+  "$API_DIR/file_versions.hurl" \
+  "$API_DIR/file_versions_quota.hurl" \
   "$API_DIR/batch_folder_copy.hurl" \
   # derived_blob_copy and dedup_blob_cleanup share the dedup-test.jpg
   # fixture, whose hash governs their absolute `ref_count` assertions.

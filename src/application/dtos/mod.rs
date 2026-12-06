@@ -10,6 +10,7 @@ pub mod display_helpers;
 pub mod drive_dto;
 pub mod favorites_dto;
 pub mod file_dto;
+pub mod file_version_dto;
 pub mod folder_dto;
 pub mod folder_listing_dto;
 pub mod geo_dto;

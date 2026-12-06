@@ -174,8 +174,8 @@ impl RecoverableJobHandler for DrivesConsistencyCheck {
                     COALESCE(rf.name, '?')        AS name,
                     d.used_bytes                  AS used_bytes,
                     COALESCE((
-                        SELECT SUM(size)::bigint
-                          FROM storage.files
+                        SELECT total
+                          FROM storage.drive_stored_bytes
                          WHERE drive_id = d.id
                     ), 0)                          AS actual_bytes
                   FROM storage.drives d

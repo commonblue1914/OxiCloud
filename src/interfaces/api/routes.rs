@@ -429,6 +429,32 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         );
     }
 
+    // `/api/files/{id}/versions/*` — content history
+    // (`docs/architecture/file-versions.md`). Mounted only when versioning
+    // is on, so `OXICLOUD_ENABLE_FILE_VERSIONS=false` is a 404, not a
+    // hidden button. Not visitor-reachable: a share link opens the current
+    // content only. Read vs Update on the file is decided in the service.
+    if app_state.applications.file_version_service.is_some() {
+        use crate::interfaces::api::handlers::file_version_handler as fv;
+        files_router = files_router.merge(
+            GatedRouter::new()
+                .route("/{id}/versions", get(fv::list_file_versions))
+                .route(
+                    "/{id}/versions/{version_id}/content",
+                    get(fv::download_file_version),
+                )
+                .route(
+                    "/{id}/versions/{version_id}/restore",
+                    post(fv::restore_file_version),
+                )
+                .route(
+                    "/{id}/versions/{version_id}",
+                    delete(fv::delete_file_version),
+                )
+                .with_state(app_state.clone()),
+        );
+    }
+
     // Create routes for batch operations
     let batch_router = GatedRouter::new()
         // File operations

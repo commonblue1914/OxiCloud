@@ -2738,6 +2738,10 @@ impl FeaturesConfig {
             app_password_lifecycle: base.app_password_lifecycle,
             notifications_retention_days: base.notifications_retention_days,
             file_touches_retention_days: base.file_touches_retention_days,
+            file_versions: FileVersionsConfig {
+                enabled: true,
+                ..base.file_versions
+            },
         }
     }
 }
@@ -3024,6 +3028,46 @@ pub struct FeaturesConfig {
     /// Minimum 1 — 0 would purge every row on every tick, so the service
     /// clamps defensively.
     pub file_touches_retention_days: u32,
+
+    /// File version history (`docs/architecture/file-versions.md`).
+    pub file_versions: FileVersionsConfig,
+}
+
+/// File version history: whether content changes keep the replaced bytes,
+/// and how long. Versions count against drive and user quotas; when a save
+/// would exceed one, the oldest versions are pruned first (Nextcloud's
+/// rule — history only occupies free space).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileVersionsConfig {
+    /// Env: `OXICLOUD_ENABLE_FILE_VERSIONS` (default `true`).
+    pub enabled: bool,
+    /// Versions kept per file. Env: `OXICLOUD_FILE_VERSIONS_MAX_PER_FILE`
+    /// (default `50`; `0` = no per-file cap).
+    pub max_per_file: u32,
+    /// Versions superseded longer ago than this are deleted by the
+    /// `file_versions_retention` job. Env:
+    /// `OXICLOUD_FILE_VERSIONS_RETENTION_DAYS` (default `365`; `0` = no
+    /// age limit).
+    pub retention_days: u32,
+}
+
+impl Default for FileVersionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_per_file: 50,
+            retention_days: 365,
+        }
+    }
+}
+
+impl FileVersionsConfig {
+    pub fn policy(&self) -> crate::application::ports::file_version_ports::FileVersionPolicy {
+        crate::application::ports::file_version_ports::FileVersionPolicy {
+            enabled: self.enabled,
+            max_per_file: self.max_per_file,
+        }
+    }
 }
 
 /// When an app password goes stale, and when the janitor removes it.
@@ -3593,6 +3637,7 @@ impl Default for FeaturesConfig {
             app_password_lifecycle: AppPasswordLifecycleConfig::default(),
             notifications_retention_days: 30, // 30 days is the plan's default
             file_touches_retention_days: 120, // > the 90-day query maximum
+            file_versions: FileVersionsConfig::default(),
         }
     }
 }
@@ -4936,6 +4981,24 @@ impl AppConfig {
             && let Ok(val) = raw.parse::<u32>()
         {
             config.features.file_touches_retention_days = val.max(1);
+        }
+
+        // File versions. Same discipline: an unparseable value keeps the
+        // default rather than failing boot.
+        if let Ok(raw) = env::var("OXICLOUD_ENABLE_FILE_VERSIONS")
+            && let Ok(val) = raw.parse::<bool>()
+        {
+            config.features.file_versions.enabled = val;
+        }
+        if let Ok(raw) = env::var("OXICLOUD_FILE_VERSIONS_MAX_PER_FILE")
+            && let Ok(val) = raw.parse::<u32>()
+        {
+            config.features.file_versions.max_per_file = val;
+        }
+        if let Ok(raw) = env::var("OXICLOUD_FILE_VERSIONS_RETENTION_DAYS")
+            && let Ok(val) = raw.parse::<u32>()
+        {
+            config.features.file_versions.retention_days = val;
         }
 
         if let Ok(enable_search) = env::var("OXICLOUD_ENABLE_SEARCH").map(|v| v.parse::<bool>())

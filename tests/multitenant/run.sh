@@ -72,6 +72,28 @@ cd "$HERE"
 echo "── 10 two tenants: upload, list, share, download, isolation, disabled surfaces"
 hurl --test "${VARS[@]}" 10_two_tenants.hurl
 
+echo "── 12 file versions stay inside their tenant (M2)"
+hurl --test "${VARS[@]}" 12_versions.hurl
+V1_HASH=$(b3sum --no-names "$HERE/fixtures/versioned-1.txt")
+# Every version row carries its file's tenant (the composite FK makes any
+# other value impossible; this checks the write path set it at all).
+db_sql -c "SELECT count(*) FROM storage.file_versions v JOIN storage.files f ON f.id = v.file_id
+           WHERE v.tenant_id <> f.tenant_id" | grep -qx 0
+# After A deleted its version and B restored its own, B holds the v2
+# content as history (restore turned it into a version) and A holds none.
+db_sql -c "SELECT count(*) FROM storage.file_versions v JOIN auth.tenants t ON t.id = v.tenant_id
+           WHERE t.slug = 'tenant-a'" | grep -qx 0
+db_sql -c "SELECT count(*) FROM storage.file_versions v JOIN auth.tenants t ON t.id = v.tenant_id
+           WHERE t.slug = 'tenant-b'" | grep -qx 2
+# B's restored v1 is referenced by its file AND its version: one manifest
+# in B's tenant with ref_count 2. A's v1 manifest is unreferenced (A's
+# version was deleted) and waits for GC: ref_count 0, still B-independent.
+db_sql -c "SELECT m.ref_count FROM storage.chunk_manifests m JOIN auth.tenants t ON t.id = m.tenant_id
+           WHERE t.slug = 'tenant-b' AND m.file_hash = '$V1_HASH'" | grep -qx 2
+db_sql -c "SELECT m.ref_count FROM storage.chunk_manifests m JOIN auth.tenants t ON t.id = m.tenant_id
+           WHERE t.slug = 'tenant-a' AND m.file_hash = '$V1_HASH'" | grep -qx 0
+echo "   ok: version rows and references are per tenant"
+
 echo "── cookie door: A's session cookie on B's hostname"
 A_COOKIE=$(curl -sf -o /dev/null -c - -X POST "$BASE/api/auth/login" -H "Host: a.test" \
   -H 'Content-Type: application/json' -d '{"username":"owner","password":"OwnerPasswordA1!"}' \

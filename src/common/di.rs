@@ -733,14 +733,24 @@ impl AppServiceFactory {
                 folder_repo_concrete.clone(),
             ));
 
-        let file_write_repository: Arc<FileBlobWriteRepository> =
-            Arc::new(FileBlobWriteRepository::new(
+        let file_write_repository: Arc<FileBlobWriteRepository> = Arc::new(
+            FileBlobWriteRepository::new(
                 db_pool.clone(),
                 core.blob_handler.clone(),
                 // Shared blob-hash cache: the write side invalidates entries
                 // on content swaps/deletes so reads never serve stale blobs.
                 file_read_repository.blob_hash_cache(),
-            ));
+            )
+            // Content swaps keep the replaced bytes as versions
+            // (docs/architecture/file-versions.md).
+            .with_version_policy(self.config.features.file_versions.policy()),
+        );
+
+        let file_version_repository = Arc::new(
+            crate::infrastructure::repositories::pg::file_version_pg_repository::FileVersionPgRepository::new(
+                db_pool.clone(),
+            ),
+        );
 
         // I18n repository — file-system backed, gated by the locale
         // registry built at factory construction.
@@ -791,6 +801,7 @@ impl AppServiceFactory {
             trash_repository,
             recent_changes_repository,
             folder_sync_change_repository,
+            file_version_repository,
         }
     }
 
@@ -1008,9 +1019,25 @@ impl AppServiceFactory {
             ),
         );
 
+        // File version history. `None` when the feature is off: the
+        // routes are then not mounted (routes.rs), so the surface is a 404
+        // rather than a hidden button.
+        let file_version_service = self.config.features.file_versions.enabled.then(|| {
+            Arc::new(
+                crate::application::services::file_version_service::FileVersionService::new(
+                    repos.file_version_repository.clone(),
+                    authz.clone(),
+                    core.blob_handler.clone(),
+                    repos.file_read_repository.clone(),
+                    file_upload_service.clone(),
+                ),
+            )
+        });
+
         tracing::info!("Application services initialized");
 
         ApplicationServices {
+            file_version_service,
             // Concrete types for handlers that need them
             folder_service_concrete: folder_service.clone(),
             // Traits for abstraction
@@ -3277,12 +3304,36 @@ impl AppServiceFactory {
             .unwrap_or_else(|| pool.clone());
         let _ = Arc::new(
             crate::infrastructure::services::file_touches_cleanup_service::FileTouchesCleanupService::new(
-                touches_pool,
+                touches_pool.clone(),
                 app_state.core.config.features.file_touches_retention_days,
             ),
         )
         .register(&app_state.core.job_registry)
         .await;
+
+        // File version retention (age, per-file cap, quota pruning). Runs
+        // per tenant like every job. Registered even when versioning is
+        // switched off, so history recorded before the switch still ages
+        // out instead of being kept forever. Maintenance pool, same
+        // reasoning as the touches sweep above.
+        {
+            let versions = app_state.core.config.features.file_versions;
+            let repo: Arc<dyn crate::application::ports::file_version_ports::FileVersionRepository> =
+                Arc::new(
+                    crate::infrastructure::repositories::pg::file_version_pg_repository::FileVersionPgRepository::new(
+                        touches_pool.clone(),
+                    ),
+                );
+            let _ = Arc::new(
+                crate::infrastructure::services::file_versions_retention_service::FileVersionsRetentionService::new(
+                    repo,
+                    versions.retention_days,
+                    versions.max_per_file,
+                ),
+            )
+            .register(&app_state.core.job_registry)
+            .await;
+        }
 
         // 9a-collab. Collab-doc session pool (Yjs over the bus).
         // Feature-gated by `OXICLOUD_ENABLE_MARKDOWN_COLLAB` AND
@@ -4368,6 +4419,11 @@ pub struct RepositoryServices {
     /// RFC 6578 `sync-collection` change log for WebDAV files/folders.
     pub folder_sync_change_repository:
         Arc<crate::infrastructure::repositories::pg::FolderSyncChangePgRepository>,
+    /// File version history (reads + removals; inserts happen in the
+    /// write repository's content swap).
+    pub file_version_repository: Arc<
+        crate::infrastructure::repositories::pg::file_version_pg_repository::FileVersionPgRepository,
+    >,
 }
 
 /// Container for application services
@@ -4378,6 +4434,9 @@ pub struct ApplicationServices {
     // Traits for abstraction
     pub folder_service: Arc<FolderService>,
     pub file_upload_service: Arc<FileUploadService>,
+    /// File version history; `None` when `OXICLOUD_ENABLE_FILE_VERSIONS=false`.
+    pub file_version_service:
+        Option<Arc<crate::application::services::file_version_service::FileVersionService>>,
     pub delta_upload_service:
         Arc<crate::application::services::delta_upload_service::DeltaUploadService>,
     pub file_retrieval_service: Arc<FileRetrievalService>,

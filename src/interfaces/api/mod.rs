@@ -195,6 +195,11 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         handlers::favorites_handler::add_favorite,
         handlers::favorites_handler::remove_favorite,
         handlers::favorites_handler::batch_add_favorites,
+        // File version history
+        handlers::file_version_handler::list_file_versions,
+        handlers::file_version_handler::download_file_version,
+        handlers::file_version_handler::restore_file_version,
+        handlers::file_version_handler::delete_file_version,
         // Recent handlers (free functions)
         handlers::recent_changes_handler::list_recent_changes,
         handlers::recent_handler::list_recent_resources,
@@ -496,6 +501,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             UploadPreflightResponse,
             PreflightExistingFolderDto,
             PreflightExistingFileDto,
+            crate::application::dtos::file_version_dto::FileVersionDto,
             PreflightKindConflictDto,
             RenameFolderDto,
             MoveFolderDto,

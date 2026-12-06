@@ -36,6 +36,7 @@ mod user_pg_repository;
 // ── Blob-storage repositories ──
 pub mod file_blob_read_repository;
 pub mod file_blob_write_repository;
+pub mod file_version_pg_repository;
 pub mod folder_db_repository;
 pub mod folder_sync_change_pg_repository;
 pub mod sync_change_log_pg_repository;

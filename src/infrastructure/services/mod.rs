@@ -36,6 +36,7 @@ pub mod ffmpeg_video_frame_service;
 pub mod file_content_cache;
 pub mod file_system_i18n_service;
 pub mod file_touches_cleanup_service;
+pub mod file_versions_retention_service;
 pub mod files_consistency_service;
 pub mod folders_consistency_service;
 pub mod grant_cleanup_service;

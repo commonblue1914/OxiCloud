@@ -287,6 +287,72 @@ async fn runtime_role_with_reused_pool_exposes_nothing_without_the_right_tenant(
     );
     assert!(visible_blobs(m, &all).await.is_empty());
 
+    // 8. Every table added later is held to the same rule. A table in an
+    //    application schema is either tenant-scoped — a `tenant_id`
+    //    column, row-level security on, the `tenant_isolation` policy —
+    //    or one of the few platform tables, listed here by name. Added in
+    //    M2 with `storage.file_versions`: a new table that forgot the
+    //    tenant column or the policy would otherwise pass every other
+    //    test here, because none of them seeds it.
+    const PLATFORM_TABLES: &[&str] = &[
+        "auth.tenants",
+        "auth.tenant_hostnames",
+        "auth.admin_settings",
+        "storage.drive_policy_defaults",
+    ];
+    let unscoped: Vec<String> = sqlx::query_scalar(
+        "SELECT n.nspname || '.' || c.relname
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE c.relkind IN ('r', 'p')
+            AND n.nspname IN ('auth', 'storage', 'caldav', 'carddav', 'audio',
+                              'faces', 'jobs', 'notif', 'collab')
+            AND NOT (n.nspname || '.' || c.relname = ANY($1))
+            AND NOT (
+                EXISTS (SELECT 1 FROM pg_attribute a
+                         WHERE a.attrelid = c.oid AND a.attname = 'tenant_id'
+                           AND NOT a.attisdropped)
+                AND c.relrowsecurity
+                AND EXISTS (SELECT 1 FROM pg_policy p
+                             WHERE p.polrelid = c.oid AND p.polname = 'tenant_isolation'))
+          ORDER BY 1",
+    )
+    .bind(PLATFORM_TABLES)
+    .fetch_all(&owner)
+    .await
+    .expect("scan tables");
+    assert!(
+        unscoped.is_empty(),
+        "tables neither tenant-scoped nor listed as platform tables: {unscoped:?}"
+    );
+
+    // 9. ...and every foreign key between two tenant-scoped tables carries
+    //    the tenant, so a cross-tenant reference is a constraint violation
+    //    rather than a policy question (step 6, generalised). The
+    //    `<table>_tenant_fk` keys to auth.tenants are the tenant column
+    //    itself.
+    let single_column_fks: Vec<String> = sqlx::query_scalar(
+        "SELECT c.conrelid::regclass::text || '.' || c.conname
+           FROM pg_constraint c
+          WHERE c.contype = 'f'
+            AND c.confrelid <> 'auth.tenants'::regclass
+            AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.conrelid
+                          AND a.attname = 'tenant_id' AND NOT a.attisdropped)
+            AND EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.confrelid
+                          AND a.attname = 'tenant_id' AND NOT a.attisdropped)
+            AND NOT EXISTS (SELECT 1 FROM pg_attribute a
+                             WHERE a.attrelid = c.conrelid AND a.attname = 'tenant_id'
+                               AND a.attnum = ANY(c.conkey))
+          ORDER BY 1",
+    )
+    .fetch_all(&owner)
+    .await
+    .expect("scan foreign keys");
+    assert!(
+        single_column_fks.is_empty(),
+        "foreign keys between tenant-scoped tables without tenant_id: {single_column_fks:?}"
+    );
+
     pools.primary.close().await;
     pools.maintenance.close().await;
     owner.close().await;
