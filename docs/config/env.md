@@ -123,6 +123,8 @@ DPoP cryptographically binds a session cookie to a browser-held ECDSA keypair (P
 | `OXICLOUD_RATE_LIMIT_USER_PROFILE_WINDOW_SECS` | `60` | User-profile lookup window (seconds) |
 | `OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_MAX` | `240` | Max delta-upload requests per **caller** per window |
 | `OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_WINDOW_SECS` | `60` | Delta-upload window (seconds) |
+| `OXICLOUD_RATE_LIMIT_DROP_MAX` | `30` | Max anonymous uploads through one upload-only public link per client **address and link** per window |
+| `OXICLOUD_RATE_LIMIT_DROP_WINDOW_SECS` | `60` | Upload-only link window (seconds) |
 | `OXICLOUD_LOCKOUT_MAX_FAILURES` | `5` | Consecutive failed logins before account lockout |
 | `OXICLOUD_LOCKOUT_DURATION_SECS` | `900` | Account lockout duration (15 minutes) |
 
@@ -146,6 +148,7 @@ rather than as a visible error.
 | Variable | Default | Description |
 |---|---|---|
 | `OXICLOUD_ENABLE_FILE_SHARING` | `true` | File/folder sharing |
+| `OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES` | `104857600` | Per-file size cap of an upload-only public link whose creator set none. See [public links and drops](../architecture/public-links-and-drops.md) |
 | `OXICLOUD_ENABLE_TRASH` | `true` | Trash / recycle bin |
 | `OXICLOUD_ENABLE_SEARCH` | `true` | Full-text and metadata search |
 | `OXICLOUD_ENABLE_MUSIC` | `true` | Music playlists and audio metadata |

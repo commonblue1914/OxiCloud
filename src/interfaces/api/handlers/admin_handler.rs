@@ -68,6 +68,7 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
     let mut router = GatedRouter::new()
         .merge(super::admin_appearance_handler::routes())
         .merge(super::tenant_quota_handler::admin_routes())
+        .merge(super::link_policy_handler::admin_routes())
         .merge(super::owner_departure_handler::admin_routes());
 
     // External file mounts — CRUD registered only when the feature

@@ -1,8 +1,7 @@
 # Multi-tenant fork — M2 plan and results (file platform)
 
-Status: phase A merged (fork `main` 4954fdd). Phase B done on branch
-`claude/project-thread-dg1wv6`, uncommitted, awaiting review. Phases C–E
-not started.
+Status: phases A and B merged (fork `main` a89f4c0). Phase C on branch
+`claude/project-thread-dg1wv6`, awaiting review. Phases D–E not started.
 Inputs: [`multi-tenant-m1-results.md`](multi-tenant-m1-results.md),
 [`../architecture/multi-tenancy.md`](../architecture/multi-tenancy.md).
 
@@ -117,6 +116,116 @@ Design detail: [`../architecture/file-versions.md`](../architecture/file-version
   now" is unchanged: the user stays.
 
 Detail: [`../architecture/owner-departure.md`](../architecture/owner-departure.md).
+
+### Phase C decisions
+
+Each of these changes what an operator or a tenant gets. Where the brief
+left a choice open, the safest default was taken and there is one
+setting. **Confirmed by Coleman 2026-12-06** as one package.
+
+- **Links and drops are off per tenant until its administrator enables
+  them** (multi-tenant mode only; a single-tenant install keeps every
+  default "allowed", as before). One policy row per tenant
+  (`links_enabled`, `drops_enabled`, `require_password`,
+  `max_expiry_days`), set at `PUT /api/admin/tenant/link-policy`.
+  Rejected: a server-wide switch (one tenant's choice would be every
+  tenant's) and on-by-default (a tenant that never thought about public
+  links would have them).
+- **A token on the wrong tenant's hostname is an unknown token.** Same
+  status, same body; the real reason goes to the audit log only
+  (`token_of_other_tenant`), looked up after the answer is decided and
+  detached from the request. Rejected: a redirect to the right hostname
+  (it confirms the token exists and names another tenant).
+- **Switching links off closes existing links and open visitor sessions
+  at once, and keeps the rows.** Switching back on reopens them.
+  Rejected: deleting links on switch-off (not reversible).
+- **Password and expiry rules bind new and changed links only.** Existing
+  links are not revoked retroactively. Rejected: closing every
+  non-compliant link when the rule is set (silently breaks links people
+  have already sent; the administrator can switch links off instead).
+- **Two permission levels: `read` and `upload_only`.** No "upload and
+  read". A drop has no token grant and issues no visitor session, so
+  "cannot list, read, download, overwrite or delete" is the absence of a
+  credential, not a rule someone must remember to check.
+- **A drop's receipt says only "received" and the size.** Collisions are
+  renamed on the server and the stored name is not returned, so a visitor
+  cannot learn what the folder holds.
+- **Every drop has a per-file cap.** The link's own, else
+  `OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES` (100 MiB). Total bytes and file
+  count are optional per link. The counters are the reservation (one
+  conditional `UPDATE`), and count what was accepted, not what the folder
+  still holds.
+- **Dropped bytes count against the folder's drive, its owner and the
+  tenant**, through the same quota check and write path as a signed-in
+  upload. Over quota is 507 for the visitor and an audit line for the
+  operator.
+- **A drop acts with its creator's authority.** Each upload re-checks
+  that the creator still has write access and is active. While the
+  creator is deactivated the drop is closed (read links stay open, as in
+  phase B); after handover the drive's new owner holds it and it works
+  again.
+- **Drop uploads are rate limited per client address and link**
+  (`OXICLOUD_RATE_LIMIT_DROP_MAX` 30 per
+  `OXICLOUD_RATE_LIMIT_DROP_WINDOW_SECS` 60).
+- **No new web UI.** The share dialog was not broken by the API change,
+  so the tenant policy and drop creation are API only for now.
+
+Detail: [`../architecture/public-links-and-drops.md`](../architecture/public-links-and-drops.md).
+
+## Phase C results
+
+Built on `3f25cd8` (phase B, since merged as `a89f4c0` with the same tree).
+
+| Requirement | Result | Evidence |
+|---|---|---|
+| A link's token opens only on its tenant's hostnames; elsewhere it is an unknown token | Pass | `tests/multitenant/50_links_and_drops.hurl` (A's token on B's hostname: same 404 body as a random token, for landing, verify and upload); `run.sh` finds `unknown_token` and `token_of_other_tenant` in the audit log and no full token |
+| Visitor session and unlock cookie carry the tenant | Pass | `50_links_and_drops.hurl` (A's ring and unlock cookie presented on B: ignored; audit `ring_of_other_tenant`); unit tests in `share_ring.rs`, `share_unlock_cookie.rs` |
+| Link tables tenant-scoped (RLS, composite FKs) | Pass | `multi_tenant_db_isolation.rs` step 10 with the runtime role; steps 8-9 (every table scoped, every FK carries `tenant_id`) |
+| Off by default per tenant; the admin's switch opens and closes links at once | Pass | `10_two_tenants.hurl` (policy default off, `POST /api/shares` 405); `50_links_and_drops.hurl` (enable, use, disable: link and open session closed, audit `tenant_links_disabled`; re-enable reopens) |
+| Expiry, password, permission, download limit, revocation, tenant policy enforced in the service | Pass | `tests/api/link_controls_and_drops.hurl` sections A, B, E, F, G (192 requests in the file) |
+| Drop: no list, read, download, overwrite or delete; renamed collisions; no existence oracle | Pass | `link_controls_and_drops.hurl` sections C, D (every other door 401/404 for the visitor; same receipt for a first and a colliding upload; owner sees both files) |
+| Drop bounded: per-file cap 413, link caps 507, quotas 507, rate limit 429 | Pass | `link_controls_and_drops.hurl` sections C, G, H; `share_drop_pg_repository.rs` integration tests (each cap, release, expiry, 20 concurrent visitors for 3 slots) |
+| Provenance, same write path and blob namespace | Pass | `run.sh` step 50 DB and blob checks (the file, its blob and its `share_drop_uploads` row are tenant A's; nothing in B); `provenance_survives_revoking_the_link` |
+| Owner departure: links on a handed-over drive keep working | Pass | `link_controls_and_drops.hurl` section I (same token before and after handover, for a read link and a drop; drop closed while the creator is only deactivated) |
+| Refusals audited, password and token never logged | Pass | audit lines checked by `run.sh`; token logged as a short prefix only |
+
+### Regression run (2026-12-06, NexusNode01, Docker Desktop + WSL)
+
+| Suite | Result | Baseline (phase B, same machine) |
+|---|---|---|
+| `just check` (fmt, clippy `-D warnings`) | clean | clean |
+| `just test` (unit) | 1,752 passed, 3 ignored | 1,737 passed |
+| `just test-integration` | lib 1,890 passed, 3 ignored; `multi_tenant_db_isolation` passed | lib 1,863 passed |
+| `just api-test` (`WOPI_MOCK_PORT=19100`) | main batch 166 of 166 files, 3,965 requests; every later phase passed; storage cleanup: every consistency job clean; WebDAV, drive-root WebDAV, OIDC and SSO-only chains passed; litmus not installed, skipped | 164 files, 3,703 requests |
+| `tests/multitenant/run.sh` | PASS: 10 Hurl files, 270 requests, every DB, blob and log check | PASS: 9 files, 194 requests |
+| Frontend (`npm run check`, `npm run test:unit`) | clean; 1,159 passed, 2 skipped | same |
+| OpenAPI | spec and TS SDK regenerated (`OXICLOUD_VERSION=0.10.1`); "macro and policy agree on every operation"; semantic lint clean. The breaking-change check (`oasdiff`) is not installed on this machine and was not run | regenerated |
+
+Found and fixed while building, each pinned by the test named:
+
+- **A too-large file answered 507 instead of 413** when the link's
+  remaining total was smaller than its per-file cap. The stream is now
+  always cut at the per-file cap and the total is decided by the
+  reservation (`link_controls_and_drops.hurl` section C).
+- **Three new settings were missing from the known-settings table**
+  (`config_file::known_table_covers_every_env_var` failed); added there,
+  to `example.env` and to `docs/config/env.md`.
+
+### Phase C follow-ups
+
+- **Web UI.** No screen for the tenant link policy, for creating a drop,
+  or a visitor upload page; all three are API only.
+- **A read link's open visitor session outlives a password change** until
+  the session expires (8 h). The unlock cookie is revoked at once.
+  Closing this needs the ring to carry the password fingerprint too.
+- **Retroactive policy.** `require_password` and `max_expiry_days` do not
+  close links that already exist.
+- **Still off in multi-tenant mode:** ZIP / batch download (including
+  through a public link), search, magic-link invitations.
+- **Link tokens are unique across the server**, not per tenant. Harmless
+  (tokens are random) and what lets the audit name the owning tenant.
+- **Drop notifications.** The owner is not told when a file arrives;
+  notifications are forced off in multi-tenant mode with the message bus.
 
 ## Phase B results
 

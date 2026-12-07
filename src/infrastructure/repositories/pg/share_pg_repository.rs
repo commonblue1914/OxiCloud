@@ -5,8 +5,34 @@ use uuid::Uuid;
 use crate::{
     application::ports::share_ports::ShareStoragePort,
     common::errors::DomainError,
-    domain::entities::share::{Share, ShareItemType},
+    domain::entities::share::{DropLimits, Share, ShareItemType, SharePermission},
 };
+
+/// The columns every read of a link returns, for `FROM storage.shares s
+/// LEFT JOIN storage.share_drops d ON d.share_id = s.id`.
+///
+/// One list, because [`SharePgRepository::row_to_entity`] reads all of
+/// them and the four reads used to repeat it. `expires_at` has two homes:
+/// a read link's is on its token grant (the grant is what expires), an
+/// upload-only link has no grant and keeps it with its limits.
+macro_rules! share_columns {
+    () => {
+        r#"s.id, s.item_id, s.item_name, s.item_type, s.token, s.password_hash,
+                COALESCE(
+                    (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
+                       FROM storage.role_grants ag
+                      WHERE ag.subject_type = 'token' AND ag.subject_id = s.id),
+                    EXTRACT(EPOCH FROM d.expires_at)::BIGINT) AS expires_at,
+                s.created_at, s.created_by, s.access_count, s.max_downloads, s.download_count,
+                s.permission,
+                d.share_id IS NOT NULL AS is_drop,
+                d.max_file_bytes  AS drop_max_file_bytes,
+                d.max_total_bytes AS drop_max_total_bytes,
+                d.max_files       AS drop_max_files,
+                d.bytes_received  AS drop_bytes_received,
+                d.files_received  AS drop_files_received"#
+    };
+}
 
 /// PostgreSQL implementation of [`ShareStoragePort`].
 ///
@@ -69,6 +95,52 @@ impl SharePgRepository {
         let item_type =
             ShareItemType::try_from(item_type_str.as_str()).unwrap_or(ShareItemType::File);
 
+        // A stored value outside the CHECK constraint cannot exist; if one
+        // ever did, refuse the row rather than serve it as a readable link.
+        let permission = match row.try_get::<String, _>("permission") {
+            Ok(p) => SharePermission::parse(&p)
+                .map_err(|e| DomainError::internal_error("Share", e.to_string()))?,
+            Err(e) => {
+                return Err(DomainError::internal_error(
+                    "Share",
+                    format!("Failed to read permission: {e}"),
+                ));
+            }
+        };
+        // Only the joined reads carry the drop columns; the INSERT/UPDATE
+        // `RETURNING` paths do not, and their callers re-read when they
+        // need the limits.
+        let drop = match row.try_get::<bool, _>("is_drop") {
+            Ok(true) => Some(DropLimits {
+                max_file_bytes: row
+                    .try_get::<i64, _>("drop_max_file_bytes")
+                    .map(|v| v.max(0) as u64)
+                    .map_err(|e| {
+                        DomainError::internal_error(
+                            "Share",
+                            format!("Failed to read drop cap: {e}"),
+                        )
+                    })?,
+                max_total_bytes: row
+                    .try_get::<Option<i64>, _>("drop_max_total_bytes")
+                    .unwrap_or(None)
+                    .map(|v| v.max(0) as u64),
+                max_files: row
+                    .try_get::<Option<i32>, _>("drop_max_files")
+                    .unwrap_or(None)
+                    .map(|v| v.max(0) as u32),
+                bytes_received: row
+                    .try_get::<i64, _>("drop_bytes_received")
+                    .unwrap_or(0)
+                    .max(0) as u64,
+                files_received: row
+                    .try_get::<i32, _>("drop_files_received")
+                    .unwrap_or(0)
+                    .max(0) as u32,
+            }),
+            _ => None,
+        };
+
         Ok(Share::from_raw(
             id,
             item_id,
@@ -82,7 +154,131 @@ impl SharePgRepository {
             access_count as u64,
             max_downloads.map(|v| v as u32),
             download_count as u64,
-        ))
+        )
+        .with_permission(permission)
+        .with_drop_limits(drop))
+    }
+
+    /// Which tenant a link token belongs to, read across tenants.
+    ///
+    /// For ONE purpose: labelling the audit line when a token did not
+    /// resolve for the request's tenant, so an operator can tell a
+    /// mistyped token from tenant A's link being tried on tenant B's
+    /// hostname. The caller runs it in `tenant_context::platform_scope`
+    /// and never lets the answer change the response. Outside a platform
+    /// scope it sees only the current tenant, like every other query.
+    pub async fn tenant_of_token(&self, token: &str) -> Result<Option<Uuid>, DomainError> {
+        sqlx::query_scalar("SELECT tenant_id FROM storage.shares WHERE token = $1")
+            .bind(token)
+            .fetch_optional(&*self.db_pool)
+            .await
+            .map_err(|e| {
+                DomainError::internal_error("Share", format!("Failed to look up token: {e}"))
+            })
+    }
+
+    /// Create an upload-only link: the share row and its limits, in one
+    /// transaction, so a drop never exists without a size cap.
+    pub async fn save_drop_share(
+        &self,
+        share: &Share,
+        limits: &DropLimits,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Share, DomainError> {
+        let db = |what: &'static str| {
+            move |e: sqlx::Error| {
+                tracing::error!("Database error saving drop ({what}): {}", e);
+                DomainError::internal_error("Share", format!("Failed to save drop: {e}"))
+            }
+        };
+        let mut tx = self.db_pool.begin().await.map_err(db("begin"))?;
+        sqlx::query(
+            r#"
+            INSERT INTO storage.shares
+                (id, item_id, item_name, item_type, token, password_hash,
+                 created_at, created_by, access_count, max_downloads, download_count, permission)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 0, NULL, 0, $9)
+            "#,
+        )
+        .bind(share.id())
+        .bind(share.item_id())
+        .bind(share.item_name())
+        .bind(share.item_type().to_string())
+        .bind(share.token())
+        .bind(share.password_hash())
+        .bind(share.created_at() as i64)
+        .bind(share.created_by())
+        .bind(share.permission().as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(db("share"))?;
+        sqlx::query(
+            r#"
+            INSERT INTO storage.share_drops
+                (share_id, expires_at, max_file_bytes, max_total_bytes, max_files)
+            VALUES ($1, $2, $3, $4, $5)
+            "#,
+        )
+        .bind(share.id())
+        .bind(expires_at)
+        .bind(i64::try_from(limits.max_file_bytes).unwrap_or(i64::MAX))
+        .bind(
+            limits
+                .max_total_bytes
+                .map(|v| i64::try_from(v).unwrap_or(i64::MAX)),
+        )
+        .bind(
+            limits
+                .max_files
+                .map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db("limits"))?;
+        tx.commit().await.map_err(db("commit"))?;
+        self.find_share_by_id_for_user(share.id(), share.created_by())
+            .await
+    }
+
+    /// Change an upload-only link's expiry and limits. `None` leaves a
+    /// field as it is; `Some(None)` clears an optional one.
+    pub async fn update_drop(
+        &self,
+        share_id: Uuid,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        max_file_bytes: Option<u64>,
+        max_total_bytes: Option<Option<u64>>,
+        max_files: Option<Option<u32>>,
+    ) -> Result<(), DomainError> {
+        let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        sqlx::query(
+            r#"
+            UPDATE storage.share_drops SET
+                expires_at      = COALESCE($2, expires_at),
+                max_file_bytes  = COALESCE($3, max_file_bytes),
+                max_total_bytes = CASE WHEN $4 THEN $5 ELSE max_total_bytes END,
+                max_files       = CASE WHEN $6 THEN $7 ELSE max_files END
+            WHERE share_id = $1
+            "#,
+        )
+        .bind(share_id)
+        .bind(expires_at)
+        .bind(max_file_bytes.map(big))
+        .bind(max_total_bytes.is_some())
+        .bind(max_total_bytes.flatten().map(big))
+        .bind(max_files.is_some())
+        .bind(
+            max_files
+                .flatten()
+                .map(|v| i32::try_from(v).unwrap_or(i32::MAX)),
+        )
+        .execute(&*self.db_pool)
+        .await
+        .map_err(|e| {
+            tracing::error!("Database error updating drop: {}", e);
+            DomainError::internal_error("Share", format!("Failed to update drop: {e}"))
+        })?;
+        Ok(())
     }
 }
 
@@ -92,9 +288,9 @@ impl ShareStoragePort for SharePgRepository {
             r#"
             INSERT INTO storage.shares
                 (id, item_id, item_name, item_type, token, password_hash,
-                 created_at, created_by, access_count, max_downloads, download_count)
+                 created_at, created_by, access_count, max_downloads, download_count, permission)
             VALUES
-                ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             ON CONFLICT (id) DO UPDATE SET
                 item_name     = EXCLUDED.item_name,
                 password_hash = EXCLUDED.password_hash,
@@ -105,7 +301,7 @@ impl ShareStoragePort for SharePgRepository {
                 (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
                  FROM storage.role_grants ag
                  WHERE ag.subject_type = 'token' AND ag.subject_id = id) AS expires_at,
-                created_at, created_by, access_count, max_downloads, download_count
+                created_at, created_by, access_count, max_downloads, download_count, permission
             "#,
         )
         .bind(share.id())
@@ -119,6 +315,7 @@ impl ShareStoragePort for SharePgRepository {
         .bind(share.access_count() as i64)
         .bind(share.max_downloads().map(i64::from))
         .bind(share.download_count() as i64)
+        .bind(share.permission().as_str())
         .fetch_one(&*self.db_pool)
         .await
         .map_err(|e| {
@@ -145,6 +342,9 @@ impl ShareStoragePort for SharePgRepository {
                      (SELECT MIN(ag.expires_at)
                         FROM storage.role_grants ag
                        WHERE ag.subject_type = 'token' AND ag.subject_id = s.id) > NOW(),
+                     (SELECT d.expires_at > NOW()
+                        FROM storage.share_drops d
+                       WHERE d.share_id = s.id),
                      TRUE)
             "#,
         )
@@ -180,17 +380,16 @@ impl ShareStoragePort for SharePgRepository {
     }
 
     async fn find_share_by_token(&self, token: &str) -> Result<Share, DomainError> {
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             r#"
-            SELECT s.id, s.item_id, s.item_name, s.item_type, s.token, s.password_hash,
-                (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
-                 FROM storage.role_grants ag
-                 WHERE ag.subject_type = 'token' AND ag.subject_id = s.id) AS expires_at,
-                s.created_at, s.created_by, s.access_count, s.max_downloads, s.download_count
+            SELECT "#,
+            share_columns!(),
+            r#"
             FROM storage.shares s
+            LEFT JOIN storage.share_drops d ON d.share_id = s.id
             WHERE s.token = $1
-            "#,
-        )
+            "#
+        ))
         .bind(token)
         .fetch_optional(&*self.db_pool)
         .await
@@ -213,17 +412,16 @@ impl ShareStoragePort for SharePgRepository {
         id: Uuid,
         user_id: Uuid,
     ) -> Result<Share, DomainError> {
-        let row = sqlx::query(
+        let row = sqlx::query(concat!(
             r#"
-            SELECT s.id, s.item_id, s.item_name, s.item_type, s.token, s.password_hash,
-                (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
-                 FROM storage.role_grants ag
-                 WHERE ag.subject_type = 'token' AND ag.subject_id = s.id) AS expires_at,
-                s.created_at, s.created_by, s.access_count, s.max_downloads, s.download_count
+            SELECT "#,
+            share_columns!(),
+            r#"
             FROM storage.shares s
+            LEFT JOIN storage.share_drops d ON d.share_id = s.id
             WHERE s.id = $1 AND s.created_by = $2
-            "#,
-        )
+            "#
+        ))
         .bind(id)
         .bind(user_id)
         .fetch_optional(&*self.db_pool)
@@ -271,18 +469,17 @@ impl ShareStoragePort for SharePgRepository {
         item_type: &ShareItemType,
         user_id: Uuid,
     ) -> Result<Vec<Share>, DomainError> {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             r#"
-            SELECT s.id, s.item_id, s.item_name, s.item_type, s.token, s.password_hash,
-                (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
-                 FROM storage.role_grants ag
-                 WHERE ag.subject_type = 'token' AND ag.subject_id = s.id) AS expires_at,
-                s.created_at, s.created_by, s.access_count, s.max_downloads, s.download_count
+            SELECT "#,
+            share_columns!(),
+            r#"
             FROM storage.shares s
+            LEFT JOIN storage.share_drops d ON d.share_id = s.id
             WHERE s.item_id = $1 AND s.item_type = $2 AND s.created_by = $3
             ORDER BY s.created_at DESC
-            "#,
-        )
+            "#
+        ))
         .bind(item_id)
         .bind(item_type.to_string())
         .bind(user_id)
@@ -310,7 +507,7 @@ impl ShareStoragePort for SharePgRepository {
                 (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
                  FROM storage.role_grants ag
                  WHERE ag.subject_type = 'token' AND ag.subject_id = storage.shares.id) AS expires_at,
-                created_at, created_by, access_count, max_downloads, download_count
+                created_at, created_by, access_count, max_downloads, download_count, permission
             "#,
         )
         .bind(share.id())
@@ -341,20 +538,19 @@ impl ShareStoragePort for SharePgRepository {
         limit: usize,
     ) -> Result<(Vec<Share>, usize), DomainError> {
         // Single query with window function — count + rows in one roundtrip
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             r#"
-            SELECT s.id, s.item_id, s.item_name, s.item_type, s.token, s.password_hash,
-                (SELECT MIN(EXTRACT(EPOCH FROM ag.expires_at)::BIGINT)
-                 FROM storage.role_grants ag
-                 WHERE ag.subject_type = 'token' AND ag.subject_id = s.id) AS expires_at,
-                s.created_at, s.created_by, s.access_count, s.max_downloads, s.download_count,
+            SELECT "#,
+            share_columns!(),
+            r#",
                 COUNT(*) OVER() AS total_count
             FROM storage.shares s
+            LEFT JOIN storage.share_drops d ON d.share_id = s.id
             WHERE s.created_by = $1
             ORDER BY s.created_at DESC
             LIMIT $2 OFFSET $3
-            "#,
-        )
+            "#
+        ))
         .bind(user_id)
         .bind(limit as i64)
         .bind(offset as i64)

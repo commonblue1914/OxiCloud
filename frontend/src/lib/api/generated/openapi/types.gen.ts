@@ -1082,7 +1082,26 @@ export type CreateShareDto = {
      * Optional cap on content downloads. Omit or `null` for unlimited.
      */
     max_downloads?: number | null;
+    /**
+     * Upload-only links: largest single file, bytes. Omit for the
+     * server's default (`OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES`).
+     */
+    max_file_bytes?: number | null;
+    /**
+     * Upload-only links: cap on the number of files received.
+     */
+    max_files?: number | null;
+    /**
+     * Upload-only links: cap on everything received, bytes.
+     */
+    max_total_bytes?: number | null;
     password?: string | null;
+    /**
+     * `read` (the default) or `upload_only`. Fixed at creation: a link
+     * never changes kind, so a URL handed out for uploads can never
+     * start serving the folder's content.
+     */
+    permission?: string | null;
 };
 
 /**
@@ -2338,6 +2357,22 @@ export type DrivePolicies = {
      * state is `storage.shares.password_hash IS NOT NULL`.
      */
     require_public_link_password?: boolean;
+};
+
+/**
+ * What a successful drop upload answers.
+ *
+ * Deliberately nothing about the stored file: not its id, and not its
+ * name. A name collision is resolved by renaming, and echoing
+ * `report (2).pdf` would tell the visitor that `report.pdf` already
+ * exists in a folder they may not look into.
+ */
+export type DropReceiptDto = {
+    received: boolean;
+    /**
+     * Bytes the server stored for this upload.
+     */
+    size: number;
 };
 
 /**
@@ -3832,6 +3867,30 @@ export type JobSummary = {
     running: boolean;
     scheduled_via?: null | ScheduledVia;
     startup?: null | StartupTrigger;
+};
+
+/**
+ * What a tenant allows its users to do with public links. Read and
+ * written whole: a `PUT` replaces every field.
+ */
+export type LinkPolicyDto = {
+    /**
+     * Upload-only links (drops). Has effect only with `links_enabled`.
+     */
+    drops_enabled: boolean;
+    /**
+     * Public links may be created and existing ones open. `false` closes
+     * every link of the tenant at once; they are kept, not deleted.
+     */
+    links_enabled: boolean;
+    /**
+     * A link must expire within this many days. `null` = no cap.
+     */
+    max_expiry_days?: number | null;
+    /**
+     * Every new link needs a password, and one cannot be removed.
+     */
+    require_password: boolean;
 };
 
 /**
@@ -6200,6 +6259,34 @@ export type SetupAdminDto = {
     username: string;
 };
 
+/**
+ * Limits of an upload-only link (a drop).
+ */
+export type ShareDropDto = {
+    /**
+     * Bytes received so far. Shown to the link's owner only: a visitor
+     * learns nothing about what others uploaded, not even how much.
+     */
+    bytes_received?: number | null;
+    /**
+     * Files received so far. Owner only, like `bytes_received`.
+     */
+    files_received?: number | null;
+    /**
+     * Largest single file the link accepts, bytes.
+     */
+    max_file_bytes: number;
+    /**
+     * Cap on the number of files received. `null` = none of its own.
+     */
+    max_files?: number | null;
+    /**
+     * Cap on everything received through the link, bytes. `null` = none
+     * of its own; the drive, user and organisation quotas still apply.
+     */
+    max_total_bytes?: number | null;
+};
+
 export type ShareDto = {
     access_count: number;
     /**
@@ -6218,7 +6305,13 @@ export type ShareDto = {
      * `None` = unlimited.
      */
     max_downloads?: number | null;
+    /**
+     * `read` (view and download) or `upload_only` (a drop: the visitor
+     * may add files to the folder and can see nothing in it).
+     */
+    permission: string;
     token: string;
+    upload?: null | ShareDropDto;
     url: string;
 };
 
@@ -7063,6 +7156,18 @@ export type UpdateShareDto = {
      * Absent leaves the cap alone; `null` removes it; a number sets it.
      */
     max_downloads?: number | null;
+    /**
+     * Upload-only links: new per-file cap, bytes. Absent leaves it alone.
+     */
+    max_file_bytes?: number | null;
+    /**
+     * Upload-only links. Absent leaves it alone; `null` removes the cap.
+     */
+    max_files?: number | null;
+    /**
+     * Upload-only links. Absent leaves it alone; `null` removes the cap.
+     */
+    max_total_bytes?: number | null;
     password?: string | null;
 };
 
@@ -9604,6 +9709,66 @@ export type AcquireBackendWriteLockResponses = {
 };
 
 export type AcquireBackendWriteLockResponse = AcquireBackendWriteLockResponses[keyof AcquireBackendWriteLockResponses];
+
+export type GetLinkPolicyData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/admin/tenant/link-policy';
+};
+
+export type GetLinkPolicyErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type GetLinkPolicyResponses = {
+    /**
+     * This tenant's public-link policy (the default for the server's mode if none was set)
+     */
+    200: LinkPolicyDto;
+};
+
+export type GetLinkPolicyResponse = GetLinkPolicyResponses[keyof GetLinkPolicyResponses];
+
+export type SetLinkPolicyData = {
+    body: LinkPolicyDto;
+    path?: never;
+    query?: never;
+    url: '/api/admin/tenant/link-policy';
+};
+
+export type SetLinkPolicyErrors = {
+    /**
+     * max_expiry_days out of range
+     */
+    400: ApiErrorBody;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type SetLinkPolicyError = SetLinkPolicyErrors[keyof SetLinkPolicyErrors];
+
+export type SetLinkPolicyResponses = {
+    /**
+     * Policy replaced. Takes effect at once for new links, existing links and open visitor sessions
+     */
+    200: LinkPolicyDto;
+};
+
+export type SetLinkPolicyResponse = SetLinkPolicyResponses[keyof SetLinkPolicyResponses];
 
 export type GetOwnTenantStorageData = {
     body?: never;
@@ -15949,6 +16114,63 @@ export type AccessSharedItemResponses = {
 };
 
 export type AccessSharedItemResponse = AccessSharedItemResponses[keyof AccessSharedItemResponses];
+
+export type UploadToDropData = {
+    /**
+     * One `file` part
+     */
+    body: string;
+    path: {
+        /**
+         * Share token of an upload-only link
+         */
+        token: string;
+    };
+    query?: never;
+    url: '/api/s/{token}/upload';
+};
+
+export type UploadToDropErrors = {
+    /**
+     * No file part, or a file name that cannot be stored
+     */
+    400: ApiErrorBody;
+    /**
+     * The link has a password: POST /api/s/{token}/verify first
+     */
+    401: ApiErrorBody;
+    /**
+     * No upload-only link with this token here
+     */
+    404: ApiErrorBody;
+    /**
+     * Link expired
+     */
+    410: ApiErrorBody;
+    /**
+     * File larger than the link accepts
+     */
+    413: ApiErrorBody;
+    /**
+     * Too many uploads from this address through this link
+     */
+    429: unknown;
+    /**
+     * No room: the link's caps or the storage quotas behind it
+     */
+    507: ApiErrorBody;
+};
+
+export type UploadToDropError = UploadToDropErrors[keyof UploadToDropErrors];
+
+export type UploadToDropResponses = {
+    /**
+     * File received
+     */
+    201: DropReceiptDto;
+};
+
+export type UploadToDropResponse = UploadToDropResponses[keyof UploadToDropResponses];
 
 export type VerifySharedItemPasswordData = {
     body: VerifyPasswordRequest;

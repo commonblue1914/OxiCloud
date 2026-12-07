@@ -21,6 +21,81 @@ pub struct Share {
     /// through the link, not when the link is opened.
     max_downloads: Option<u32>,
     download_count: u64,
+    /// What a visitor holding the link may do. Not part of `from_raw`:
+    /// set with [`Share::with_permission`], `Read` otherwise.
+    permission: SharePermission,
+    /// Present on an upload-only link read from storage: its limits and
+    /// counters. `None` on a read link.
+    drop: Option<DropLimits>,
+}
+
+/// What a public link lets its visitor do.
+///
+/// Two levels on purpose. `Read` is view AND download: a visitor who can
+/// render a file can save it, so a "view only" level would promise
+/// something the server cannot enforce. `UploadOnly` is a drop (a file
+/// request): the visitor may add files to the folder and nothing else.
+/// It holds no grant, so the visitor credential opens nothing. See
+/// `docs/architecture/public-links-and-drops.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SharePermission {
+    #[default]
+    Read,
+    UploadOnly,
+}
+
+impl SharePermission {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SharePermission::Read => "read",
+            SharePermission::UploadOnly => "upload_only",
+        }
+    }
+
+    /// Strict: an unknown value is an error, never a silent `Read`.
+    pub fn parse(s: &str) -> Result<Self, ShareError> {
+        match s {
+            "read" => Ok(SharePermission::Read),
+            "upload_only" => Ok(SharePermission::UploadOnly),
+            other => Err(ShareError::ValidationError(format!(
+                "Invalid permission: {other} (expected read or upload_only)"
+            ))),
+        }
+    }
+}
+
+/// Limits and counters of an upload-only link (`storage.share_drops`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropLimits {
+    /// Largest single file accepted, bytes.
+    pub max_file_bytes: u64,
+    /// Cap on everything received through the link; `None` = none of its own.
+    pub max_total_bytes: Option<u64>,
+    /// Cap on the number of files received; `None` = none of its own.
+    pub max_files: Option<u32>,
+    pub bytes_received: u64,
+    pub files_received: u32,
+}
+
+impl DropLimits {
+    /// Whether the link's own caps leave room for one more file. The
+    /// authoritative check is the reserving UPDATE; this is the early
+    /// answer given before any byte is read.
+    pub fn has_room(&self) -> bool {
+        self.max_files.is_none_or(|m| self.files_received < m)
+            && self.max_total_bytes.is_none_or(|m| self.bytes_received < m)
+    }
+
+    /// The most one more file may weigh: the per-file cap, narrowed by
+    /// what the total cap has left.
+    pub fn next_file_cap(&self) -> u64 {
+        match self.max_total_bytes {
+            Some(total) => self
+                .max_file_bytes
+                .min(total.saturating_sub(self.bytes_received)),
+            None => self.max_file_bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +136,8 @@ impl Share {
             access_count: 0,
             max_downloads: None,
             download_count: 0,
+            permission: SharePermission::Read,
+            drop: None,
         })
     }
 
@@ -92,6 +169,8 @@ impl Share {
             access_count,
             max_downloads,
             download_count,
+            permission: SharePermission::Read,
+            drop: None,
         }
     }
 
@@ -141,10 +220,39 @@ impl Share {
         self.download_count
     }
 
+    pub fn permission(&self) -> SharePermission {
+        self.permission
+    }
+
+    pub fn is_drop(&self) -> bool {
+        self.permission == SharePermission::UploadOnly
+    }
+
+    pub fn drop_limits(&self) -> Option<&DropLimits> {
+        self.drop.as_ref()
+    }
+
     // ── Builder-style modifiers (immutable) ──
 
     pub fn with_max_downloads(mut self, max_downloads: Option<u32>) -> Self {
         self.max_downloads = max_downloads;
+        self
+    }
+
+    pub fn with_permission(mut self, permission: SharePermission) -> Self {
+        self.permission = permission;
+        self
+    }
+
+    pub fn with_drop_limits(mut self, drop: Option<DropLimits>) -> Self {
+        self.drop = drop;
+        self
+    }
+
+    /// Expiry in unix seconds. A drop's expiry is stored with its limits
+    /// (it has no grant to carry one); the repository sets it here.
+    pub fn with_expires_at(mut self, expires_at: Option<u64>) -> Self {
+        self.expires_at = expires_at;
         self
     }
 
@@ -270,6 +378,54 @@ mod tests {
             ShareItemType::File
         );
         assert!(ShareItemType::try_from("invalid").is_err());
+    }
+
+    #[test]
+    fn permission_parses_strictly_and_defaults_to_read() {
+        assert_eq!(
+            SharePermission::parse("read").unwrap(),
+            SharePermission::Read
+        );
+        assert_eq!(
+            SharePermission::parse("upload_only").unwrap(),
+            SharePermission::UploadOnly
+        );
+        // An unknown level must never fall back to a readable link.
+        assert!(SharePermission::parse("write").is_err());
+        assert!(SharePermission::parse("READ").is_err());
+        let share = Share::new(
+            "f".into(),
+            None,
+            ShareItemType::Folder,
+            test_user_id(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(share.permission(), SharePermission::Read);
+        assert!(!share.is_drop());
+    }
+
+    #[test]
+    fn drop_limits_room_and_next_file_cap() {
+        let mut d = DropLimits {
+            max_file_bytes: 100,
+            max_total_bytes: Some(250),
+            max_files: Some(3),
+            bytes_received: 200,
+            files_received: 2,
+        };
+        assert!(d.has_room());
+        // The total cap has 50 left, less than the per-file cap.
+        assert_eq!(d.next_file_cap(), 50);
+        d.files_received = 3;
+        assert!(!d.has_room());
+        d.files_received = 0;
+        d.bytes_received = 250;
+        assert!(!d.has_room());
+        d.max_total_bytes = None;
+        d.max_files = None;
+        assert!(d.has_room());
+        assert_eq!(d.next_file_cap(), 100);
     }
 
     #[test]

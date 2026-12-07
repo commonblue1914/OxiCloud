@@ -179,6 +179,36 @@ pub async fn rate_limit_share_verify(
     enforce(&limiter, "share_verify", req, next).await
 }
 
+/// Axum middleware: rate-limit anonymous uploads through an upload-only
+/// public link (`POST /api/s/{token}/upload`).
+///
+/// Keyed on client IP AND path, and the path carries the link's token: a
+/// visitor hammering one link spends that link's budget for their address
+/// only, not another link's and not another visitor's. Runs before the
+/// handler reads any byte of the body. Budget:
+/// `drop_max_requests`/`drop_window_secs`.
+pub async fn rate_limit_share_drop(
+    State(limiter): axum::extract::State<Arc<RateLimiter>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let ip = extract_client_ip(&req);
+    let key = format!("{ip}|{}", req.uri().path());
+    match limiter.check_and_increment(&key) {
+        Ok(_) => next.run(req).await,
+        Err(()) => {
+            tracing::info!(
+                target: "audit",
+                event = "share.drop_rejected",
+                reason = "rate_limited",
+                ip = %ip,
+                "👮🏻‍♂️ upload through a public link refused: too many requests",
+            );
+            too_many_requests(limiter.retry_after())
+        }
+    }
+}
+
 use axum::extract::State;
 
 /// Backs off a client that is failing authentication in a loop.

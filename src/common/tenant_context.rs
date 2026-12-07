@@ -83,6 +83,38 @@ pub fn admits(tenant: TenantId) -> bool {
     current() == Some(tenant)
 }
 
+/// The `tid` claim for a credential minted now: the current tenant, with
+/// the default tenant written as "absent" so credentials issued before
+/// multi-tenancy, and every credential of a single-tenant server, keep
+/// their meaning. `Err` when there is no tenant to mint for (multi-tenant
+/// mode outside a scope): the caller must refuse rather than issue a
+/// credential that would read as the default tenant's.
+///
+/// One rule for every signed credential the server issues (access token,
+/// share ring, share-unlock cookie), paired with [`tenant_of_claim`] and
+/// [`admits`] on the way back in.
+pub fn claim_for_minting() -> Result<Option<String>, NoTenantToMintFor> {
+    match current() {
+        Some(t) if t.is_default() => Ok(None),
+        Some(t) => Ok(Some(t.to_string())),
+        None => Err(NoTenantToMintFor),
+    }
+}
+
+/// See [`claim_for_minting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoTenantToMintFor;
+
+/// The tenant a credential's `tid` claim names. Absent is the default
+/// tenant. A present-but-unparseable claim must not read as the default
+/// tenant: it maps to the nil tenant, which no request runs for.
+pub fn tenant_of_claim(tid: Option<&str>) -> TenantId {
+    match tid {
+        None => DEFAULT_TENANT_ID,
+        Some(t) => TenantId(uuid::Uuid::parse_str(t).unwrap_or_else(|_| uuid::Uuid::nil())),
+    }
+}
+
 /// The value written to the connection's `oxicloud.tenant_id`: the tenant
 /// as text, or the empty string for "no tenant", which the SQL function
 /// `auth.current_tenant_id()` reads as NULL.
@@ -168,6 +200,23 @@ mod tests {
             other.to_string()
         );
         assert_eq!(sync_scope(other, || resolve(true)), Some(other));
+    }
+
+    /// The claim round trip every signed credential shares: the default
+    /// tenant is written as absent, and garbage never reads as it.
+    #[tokio::test]
+    async fn tenant_claims_round_trip_and_garbage_is_no_tenant() {
+        let other = TenantId(Uuid::new_v4());
+        let claim = scope(other, async { claim_for_minting() }).await.unwrap();
+        assert_eq!(claim.as_deref(), Some(other.to_string().as_str()));
+        assert_eq!(tenant_of_claim(claim.as_deref()), other);
+        let default_claim = scope(DEFAULT_TENANT_ID, async { claim_for_minting() })
+            .await
+            .unwrap();
+        assert_eq!(default_claim, None);
+        assert_eq!(tenant_of_claim(None), DEFAULT_TENANT_ID);
+        assert_eq!(tenant_of_claim(Some("not-a-uuid")), TenantId(Uuid::nil()));
+        assert_ne!(tenant_of_claim(Some("not-a-uuid")), DEFAULT_TENANT_ID);
     }
 
     /// A platform sweep has no tenant, and only multi-tenant mode turns it

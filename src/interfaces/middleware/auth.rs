@@ -105,6 +105,25 @@ pub fn require_role(cc: &CurrentCaller, min: UserRole) -> Result<(), AuthError> 
     )))
 }
 
+/// A verified ring is a credential only on a request for the tenant it
+/// was minted for. Anything else is dropped (the caller treats it as no
+/// ring at all) and audited, mirroring `tenancy.cross_tenant_rejected` /
+/// `token_of_other_tenant` for access tokens.
+fn admit_ring(ring: share_ring::Ring) -> Option<share_ring::Ring> {
+    if crate::common::tenant_context::admits(ring.tenant_id) {
+        return Some(ring);
+    }
+    tracing::info!(
+        target: "audit",
+        event = "tenancy.cross_tenant_rejected",
+        reason = "ring_of_other_tenant",
+        visitor_id = %ring.visitor_id,
+        ring_tenant = %ring.tenant_id,
+        "👮🏻‍♂️ share ring minted for another tenant presented — ignored",
+    );
+    None
+}
+
 /// The unlocked share ring, inserted into request extensions by
 /// `auth_middleware` when the browser presents a valid `oxi_shares` cookie.
 ///
@@ -418,17 +437,48 @@ pub async fn auth_middleware(
     // caller cannot act on the distinction, and an unreadable cookie must
     // never break an otherwise valid user request.
     //
-    // Not in multi-tenant mode: public links are off there, and a ring is
-    // signed with the instance-wide secret, so it names no tenant.
-    if !crate::common::tenant_context::is_multi_tenant()
-        && let Some(ring) = request
-            .headers()
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(share_ring::extract_from_cookie_header)
-            .and_then(|jwt| share_ring::verify(&state.core.config.auth.jwt_secret, jwt))
+    // A ring is signed with the instance-wide secret, so the signature
+    // alone says nothing about WHOSE links it holds. It names its tenant
+    // (`tid`, like an access token), and it is honoured only on a request
+    // for that tenant: the same `tenant_context::admits` rule
+    // `JwtService::validate_token` applies. A ring of another tenant is
+    // absent, with an audit line; the request carries on with whatever
+    // other credential it has.
+    if let Some(ring) = request
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(share_ring::extract_from_cookie_header)
+        .and_then(|jwt| share_ring::verify(&state.core.config.auth.jwt_secret, jwt))
+        .and_then(admit_ring)
     {
-        request.extensions_mut().insert(ShareRing(ring));
+        // The tenant's link policy applies to sessions already open, not
+        // only to opening one: with links switched off, a ring is not a
+        // credential. Read from the policy cache (one entry per tenant),
+        // and only for requests that carry a ring at all. A policy that
+        // cannot be read admits nothing.
+        let links_open = match state.share_service.as_ref() {
+            Some(shares) => match shares.link_policy().effective().await {
+                Ok(policy) => policy.links_enabled,
+                Err(e) => {
+                    tracing::warn!(error = %e, "link policy unreadable; share ring ignored");
+                    false
+                }
+            },
+            None => false,
+        };
+        if links_open {
+            request.extensions_mut().insert(ShareRing(ring));
+        } else {
+            tracing::info!(
+                target: "audit",
+                event = "share.access_rejected",
+                reason = "tenant_links_disabled",
+                door = "ring",
+                visitor_id = %ring.visitor_id,
+                "👮🏻‍♂️ share ring ignored: public links are closed for this tenant",
+            );
+        }
     }
 
     // Borrow the Authorization header straight from the request instead of
@@ -1132,6 +1182,7 @@ mod tests {
         let visitor = principal(CallerKind::Visitor);
         let share = Uuid::new_v4();
         let ring = share_ring::Ring {
+            tenant_id: crate::domain::entities::tenant::DEFAULT_TENANT_ID,
             visitor_id: visitor.id,
             shares: vec![share],
         };
@@ -1155,6 +1206,7 @@ mod tests {
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
         let ring = share_ring::Ring {
+            tenant_id: crate::domain::entities::tenant::DEFAULT_TENANT_ID,
             visitor_id: Uuid::new_v4(),
             shares: vec![first, second],
         };
@@ -1166,6 +1218,32 @@ mod tests {
                 Subject::Token(first),
                 Subject::Token(second),
             ],
+        );
+    }
+
+    /// A ring is honoured only for the tenant it names. The secret is
+    /// instance-wide, so this check is the whole of the tenant boundary
+    /// for a public-link visitor.
+    #[tokio::test]
+    async fn a_ring_of_another_tenant_is_not_a_credential() {
+        use crate::common::tenant_context;
+        use crate::domain::entities::tenant::TenantId;
+        let a = TenantId(Uuid::from_u128(0xA));
+        let b = TenantId(Uuid::from_u128(0xB));
+        let ring = share_ring::Ring {
+            tenant_id: a,
+            visitor_id: Uuid::new_v4(),
+            shares: vec![Uuid::new_v4()],
+        };
+        assert!(
+            tenant_context::scope(a, async { admit_ring(ring.clone()) })
+                .await
+                .is_some()
+        );
+        assert!(
+            tenant_context::scope(b, async { admit_ring(ring.clone()) })
+                .await
+                .is_none()
         );
     }
 

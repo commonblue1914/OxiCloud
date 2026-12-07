@@ -349,9 +349,28 @@ Host: {{a_host}}
 Authorization: Bearer {{a_token}}
 HTTP 404
 
+# Public links (M2 phase C): the door is routed in multi-tenant mode now,
+# and still opens nothing here, because a tenant has no public links
+# until its administrator enables them. 50_links_and_drops.hurl pins the
+# rest (isolation between tenants once they are on).
 GET {{base_url}}/api/s/anything
 Host: {{a_host}}
 HTTP 404
+
+GET {{base_url}}/api/admin/tenant/link-policy
+Host: {{a_host}}
+Authorization: Bearer {{a_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.links_enabled" == false
+jsonpath "$.drops_enabled" == false
+
+POST {{base_url}}/api/shares
+Host: {{a_host}}
+Authorization: Bearer {{a_token}}
+Content-Type: application/json
+{ "item_id": "{{a_only_id}}", "item_type": "file" }
+HTTP 405
 
 POST {{base_url}}/api/auth/app-passwords
 Host: {{a_host}}

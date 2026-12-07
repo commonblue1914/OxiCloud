@@ -16,6 +16,7 @@ pub mod folder_listing_dto;
 pub mod geo_dto;
 pub mod grant_dto;
 pub mod i18n_dto;
+pub mod link_policy_dto;
 pub mod owner_departure_dto;
 pub mod pagination;
 pub mod people_dto;
