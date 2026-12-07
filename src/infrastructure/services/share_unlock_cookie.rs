@@ -1,11 +1,23 @@
 //! Signed cookie issued after `/verify` so subsequent share requests bypass
-//! the password gate. JWT carries `sub` (share token), `exp`, `iat`.
+//! the password gate. JWT carries `sub` (share token), `exp`, `iat`, and
+//! since M2 phase C two bindings:
+//!
+//! * `tid` — the tenant it was minted for, by the same convention as the
+//!   access token (`common::tenant_context::claim_for_minting`). The secret
+//!   is instance-wide, so without it a cookie minted on one tenant's
+//!   hostname would verify on another's.
+//! * `pwf` — a fingerprint of the password hash that was verified. Changing
+//!   or removing the link's password therefore invalidates every cookie
+//!   already handed out, at once, instead of after their TTL. For an
+//!   upload-only link this cookie is the visitor's only credential, so that
+//!   is what makes a password change take effect immediately there.
 
 use chrono::Utc;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
 use crate::common::errors::DomainError;
+use crate::domain::entities::tenant::TenantId;
 
 pub const DEFAULT_TTL_SECS: i64 = 3600;
 
@@ -14,9 +26,26 @@ struct UnlockClaims {
     sub: String,
     exp: i64,
     iat: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pwf: Option<String>,
 }
 
-pub fn issue_jwt(secret: &str, share_token: &str, ttl_secs: i64) -> Result<String, DomainError> {
+/// Fingerprint of a stored password hash, for the `pwf` claim. Not a
+/// secret and not reversible to the password: it is a hash of an Argon2
+/// hash, truncated, and only ever compared for equality.
+pub fn password_fingerprint(password_hash: &str) -> String {
+    blake3::hash(password_hash.as_bytes()).to_hex()[..16].to_string()
+}
+
+pub fn issue_jwt(
+    secret: &str,
+    tenant: TenantId,
+    share_token: &str,
+    password_hash: Option<&str>,
+    ttl_secs: i64,
+) -> Result<String, DomainError> {
     if secret.is_empty() {
         return Err(DomainError::internal_error(
             "ShareUnlockCookie",
@@ -28,6 +57,8 @@ pub fn issue_jwt(secret: &str, share_token: &str, ttl_secs: i64) -> Result<Strin
         sub: share_token.to_string(),
         exp: now + ttl_secs,
         iat: now,
+        tid: (!tenant.is_default()).then(|| tenant.to_string()),
+        pwf: password_hash.map(password_fingerprint),
     };
     encode(
         &Header::new(Algorithm::HS256),
@@ -37,9 +68,16 @@ pub fn issue_jwt(secret: &str, share_token: &str, ttl_secs: i64) -> Result<Strin
     .map_err(|e| DomainError::internal_error("ShareUnlockCookie", format!("sign: {}", e)))
 }
 
-/// `true` iff the JWT is well-formed, signed by `secret`, unexpired, and its
-/// `sub` matches `share_token`. Any failure returns `false`.
-pub fn verify_jwt(secret: &str, share_token: &str, jwt: &str) -> bool {
+/// `true` iff the JWT is well-formed, signed by `secret`, unexpired, minted
+/// for `tenant`, its `sub` matches `share_token`, and it was issued against
+/// the link's CURRENT password (`password_hash`). Any failure returns `false`.
+pub fn verify_jwt(
+    secret: &str,
+    tenant: TenantId,
+    share_token: &str,
+    password_hash: Option<&str>,
+    jwt: &str,
+) -> bool {
     if secret.is_empty() || jwt.is_empty() {
         return false;
     }
@@ -55,7 +93,12 @@ pub fn verify_jwt(secret: &str, share_token: &str, jwt: &str) -> bool {
         &DecodingKey::from_secret(secret.as_bytes()),
         &validation,
     ) {
-        Ok(data) => data.claims.sub == share_token,
+        Ok(data) => {
+            data.claims.sub == share_token
+                && crate::common::tenant_context::tenant_of_claim(data.claims.tid.as_deref())
+                    == tenant
+                && data.claims.pwf == password_hash.map(password_fingerprint)
+        }
         Err(_) => false,
     }
 }
@@ -98,48 +141,79 @@ mod tests {
 
     const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const TOKEN: &str = "49dc31a5-62c8-4ce5-b82c-16092b513805";
+    const T: TenantId = crate::domain::entities::tenant::DEFAULT_TENANT_ID;
+    const HASH: Option<&str> = Some("$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA");
+
+    /// The secret is instance-wide: a cookie minted on tenant A's hostname
+    /// must not unlock anything on tenant B's.
+    #[test]
+    fn verify_rejects_another_tenants_cookie() {
+        let other = TenantId(uuid::Uuid::from_u128(7));
+        let jwt = issue_jwt(TEST_SECRET, other, TOKEN, HASH, 60).expect("issue");
+        assert!(verify_jwt(TEST_SECRET, other, TOKEN, HASH, &jwt));
+        assert!(!verify_jwt(TEST_SECRET, T, TOKEN, HASH, &jwt));
+        let default_jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, 60).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, other, TOKEN, HASH, &default_jwt));
+    }
+
+    /// Changing or removing the password revokes cookies already issued.
+    #[test]
+    fn verify_rejects_a_cookie_from_before_a_password_change() {
+        let jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, 60).expect("issue");
+        assert!(!verify_jwt(
+            TEST_SECRET,
+            T,
+            TOKEN,
+            Some("$argon2id$other"),
+            &jwt
+        ));
+        assert!(!verify_jwt(TEST_SECRET, T, TOKEN, None, &jwt));
+        // The fingerprint never contains the hash it was made from.
+        assert!(!jwt.contains("argon2"));
+        assert_eq!(password_fingerprint("x").len(), 16);
+    }
 
     #[test]
     fn issue_then_verify_succeeds() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
-        assert!(verify_jwt(TEST_SECRET, TOKEN, &jwt));
+        let jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, 60).expect("issue");
+        assert!(verify_jwt(TEST_SECRET, T, TOKEN, HASH, &jwt));
     }
 
     #[test]
     fn verify_rejects_different_token() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
-        assert!(!verify_jwt(TEST_SECRET, "other-token", &jwt));
+        let jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, 60).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, T, "other-token", HASH, &jwt));
     }
 
     #[test]
     fn verify_rejects_different_secret() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
+        let jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, 60).expect("issue");
         let other_secret = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-        assert!(!verify_jwt(other_secret, TOKEN, &jwt));
+        assert!(!verify_jwt(other_secret, T, TOKEN, HASH, &jwt));
     }
 
     #[test]
     fn verify_rejects_expired_token() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, -10).expect("issue");
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, &jwt));
+        let jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, -10).expect("issue");
+        assert!(!verify_jwt(TEST_SECRET, T, TOKEN, HASH, &jwt));
     }
 
     #[test]
     fn verify_rejects_garbage() {
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, "not.a.jwt"));
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, ""));
+        assert!(!verify_jwt(TEST_SECRET, T, TOKEN, HASH, "not.a.jwt"));
+        assert!(!verify_jwt(TEST_SECRET, T, TOKEN, HASH, ""));
     }
 
     #[test]
     fn issue_rejects_empty_secret() {
-        assert!(issue_jwt("", TOKEN, 60).is_err());
+        assert!(issue_jwt("", T, TOKEN, HASH, 60).is_err());
     }
 
     #[test]
     fn verify_rejects_empty_secret_or_jwt() {
-        let jwt = issue_jwt(TEST_SECRET, TOKEN, 60).expect("issue");
-        assert!(!verify_jwt("", TOKEN, &jwt));
-        assert!(!verify_jwt(TEST_SECRET, TOKEN, ""));
+        let jwt = issue_jwt(TEST_SECRET, T, TOKEN, HASH, 60).expect("issue");
+        assert!(!verify_jwt("", T, TOKEN, HASH, &jwt));
+        assert!(!verify_jwt(TEST_SECRET, T, TOKEN, HASH, ""));
     }
 
     #[test]

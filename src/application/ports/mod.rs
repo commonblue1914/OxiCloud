@@ -21,6 +21,7 @@ pub mod file_ports;
 pub mod file_version_ports;
 pub mod folder_ports;
 pub mod inbound;
+pub mod link_policy_ports;
 pub mod message_bus_ports;
 pub mod music_ports;
 pub mod notification_sink_ports;

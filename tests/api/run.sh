@@ -660,7 +660,10 @@ HURL_FILES=( \
   "$API_DIR/public_shares.hurl" \
   "$API_DIR/anonymous_share_session.hurl" \
   "$API_DIR/share_download_limits.hurl" \
-  "$API_DIR/share_download_attribution.hurl" \
+  "$API_DIR/share_download_attribution.hurl"   # M2 phase C. Sets the default tenant's link policy and puts the
+  # default back; after the other share scenarios so a failure midway
+  # cannot close the links they depend on.
+  "$API_DIR/link_controls_and_drops.hurl" \
   "$API_DIR/permissions.hurl" \
   "$API_DIR/grants.hurl" \
   "$API_DIR/grant_cleanup.hurl" \

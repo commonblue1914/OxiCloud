@@ -53,7 +53,9 @@ could not keep tenants apart must not start in a mode that promises it.
   handler returns.
 - **Deny by default:** only an allowlist of `/api` areas is served
   (auth, files, folders, uploads, drives, trash, recent, favorites, grants,
-  users, config, status, i18n, plus GET-only group and contact search).
+  users, shares, config, status, i18n, plus GET-only group and contact
+  search, and under `/api/s/{token}` exactly the link landing, the
+  password check and the drop upload).
   Everything else answers 404 with audit `tenancy.surface_blocked`.
   `/api/setup`, `/api/admin/*` (except users, sessions and
   `/api/admin/tenant`) and `/api/platform/*` are the default tenant's
@@ -62,7 +64,12 @@ could not keep tenants apart must not start in a mode that promises it.
   (`AppConfig::apply_multi_tenant_feature_limits`): search, music, photos,
   places, faces, video thumbnails, external mounts, WebDAV, CalDAV,
   CardDAV, calendars, NextCloud, message bus, markdown collaboration, WOPI.
-  Basic (app-password) auth and the share-ring cookie are refused.
+  Basic (app-password) auth is refused. Also off: ZIP / batch download
+  (through a public link too), content-hash lookups and magic-link
+  invitations.
+- Public links and upload-only drops are served (M2 phase C) but are
+  **off per tenant until its administrator enables them**; see
+  [Public links](#public-links-and-drops-m2-phase-c).
 
 ## Credentials
 
@@ -160,6 +167,20 @@ one from elsewhere is refused as unknown — and the custody records
 foreign keys to `auth.users (id, tenant_id)`. The same applies in
 single-tenant mode. Details: [Owner Departure](owner-departure.md).
 
+## Public links and drops (M2 phase C)
+
+A link's token opens only on its own tenant's hostnames; on any other it
+answers like an unknown token (404; audit `share.access_rejected`,
+reason `token_of_other_tenant`). The visitor session and the unlock
+cookie carry the tenant and are ignored elsewhere. The link tables
+(`storage.shares`, `share_drops`, `share_drop_uploads`,
+`tenant_link_policies`) are tenant-scoped with RLS. Each tenant's
+administrators switch links and drops on and set the rules at
+`GET/PUT /api/admin/tenant/link-policy`; the default in this mode is
+off. An anonymous drop upload runs in the tenant's scope through the
+normal upload path, so it lands in the tenant's blob namespace and counts
+on its quotas. Details: [Public Links and Drops](public-links-and-drops.md).
+
 ## Tenant administration
 
 `/api/platform/tenants` (default tenant, Owner role, admin scope):
@@ -170,7 +191,8 @@ the error says so), suspend, activate, and the storage quota
 suspended. Tenant admins manage their own users and sessions through the
 existing `/api/admin/users` and `/api/admin/sessions` (which includes
 naming a successor and `POST /api/admin/users/{id}/handover`), and read
-their storage at `/api/admin/tenant/storage`.
+their storage at `/api/admin/tenant/storage`, and set their link policy
+at `/api/admin/tenant/link-policy`.
 
 ## Known limits (M1)
 
@@ -181,6 +203,9 @@ their storage at `/api/admin/tenant/storage`.
 - A hostname or tenant state change takes up to 15 s to reach other
   server processes (host cache TTL).
 - Everything in the forced-off feature list above.
+- A public-link token is unique across the whole server, not per tenant.
+- A read link's open visitor session outlives a password change until
+  the session expires (8 h); revoking the link ends it at once.
 
 ## Tests
 
@@ -191,4 +216,5 @@ their storage at `/api/admin/tenant/storage`.
 | File versions across tenants: every version door 404s across tenants, mixed file/version ids refused, deleting one tenant's version leaves the other's identical bytes | `tests/multitenant/12_versions.hurl` + DB checks in `run.sh` |
 | Tenant quota and owner departure: a fresh tenant's quota refuses a write and prunes history instead of refusing a save, lifting it lifts the refusal, other tenants unaffected, no platform API on a tenant hostname; a successor from another tenant refused, another tenant's admin cannot act on the user, custody records and handed-over drives stay in the tenant, refusals audited | `tests/multitenant/40_tenant_quota_and_departure.hurl` + DB and log checks in `run.sh` |
 | Tenant quota counters: triggers keep them in step, pruning takes the oldest versions and never a file, recompute repairs drift, another tenant's writes leave them alone | `tenant_quota_pg_repository.rs` (`--features integration_tests`) |
+| Public links and drops: one tenant's token, visitor session and unlock cookie refused on the other's hostname exactly like an unknown token; links off by default and closed again when the admin switches them off; a drop's file, blob and provenance rows land in its own tenant; audit reasons present, no full token in the log | `tests/multitenant/50_links_and_drops.hurl` + DB, blob and log checks in `run.sh`; `multi_tenant_db_isolation.rs` step 10 |
 | Context rules, routing, hostname parsing, allowlist | unit tests in `tenant_context.rs`, `tenant_routed_blob_backend.rs`, `tenant_ports.rs`, `middleware/tenant.rs` |

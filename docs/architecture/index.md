@@ -77,6 +77,7 @@ src/
 - [Resource Listing API →](/architecture/resource-listing)
 - [Storage Quotas →](/architecture/storage-quotas) — user, drive and tenant quotas; what each counts, and why history never blocks a write
 - [Owner Departure →](/architecture/owner-departure) — what happens to a user's files when an admin deactivates or deletes them: custody, whole-drive handover to a successor, and the quota rule that refuses rather than loses
+- [Public Links and Drops →](/architecture/public-links-and-drops) — tenant-bound link tokens, the per-tenant link policy, link controls, and upload-only drops: what an anonymous visitor can and cannot do, and how an anonymous upload is bounded
 - [File Versions →](/architecture/file-versions) — every content change keeps the replaced bytes as an immutable, tenant-scoped version; restore, retention, and why history counts against quota but never blocks a save
 - [Backend Storage →](/architecture/backend-storage)
 - [Multi-Tenancy →](/architecture/multi-tenancy) — hostname-bound tenants on one server: task-scoped tenant context, row-level security with a non-owner runtime role, per-tenant blob namespaces and job runs; what is switched off in this mode

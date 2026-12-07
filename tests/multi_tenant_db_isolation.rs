@@ -353,6 +353,144 @@ async fn runtime_role_with_reused_pool_exposes_nothing_without_the_right_tenant(
         "foreign keys between tenant-scoped tables without tenant_id: {single_column_fks:?}"
     );
 
+    // 10. Public links (M2 phase C), through the repositories the server
+    //     uses. A link token is a bearer capability, so "which tenant's
+    //     rows can this lookup see" is the whole isolation question.
+    {
+        use oxicloud::application::ports::link_policy_ports::{LinkPolicy, LinkPolicyPort};
+        use oxicloud::application::ports::share_ports::ShareStoragePort;
+        use oxicloud::common::errors::ErrorKind;
+        use oxicloud::infrastructure::repositories::pg::SharePgRepository;
+        use oxicloud::infrastructure::repositories::pg::link_policy_pg_repository::LinkPolicyPgRepository;
+        use oxicloud::infrastructure::repositories::pg::share_drop_pg_repository::ShareDropPgRepository;
+        use std::sync::Arc;
+
+        let (tok_a, tok_b) = (Uuid::new_v4().to_string(), Uuid::new_v4().to_string());
+        let mut drop_ids = Vec::new();
+        for (t, tok) in [(a, &tok_a), (b, &tok_b)] {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO storage.shares
+                   (item_id, item_name, item_type, token, created_at, created_by,
+                    permission, tenant_id)
+                 VALUES ($1, 'Inbox', 'folder', $2, 0, $3, 'upload_only', $4)
+                 RETURNING id",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(tok)
+            .bind(Uuid::new_v4())
+            .bind(t.0)
+            .fetch_one(&owner)
+            .await
+            .expect("seed link");
+            sqlx::query(
+                "INSERT INTO storage.share_drops (share_id, tenant_id, max_file_bytes, max_files)
+                 VALUES ($1, $2, 100, 1)",
+            )
+            .bind(id)
+            .bind(t.0)
+            .execute(&owner)
+            .await
+            .expect("seed drop limits");
+            drop_ids.push(id);
+        }
+        let (drop_a, drop_b) = (drop_ids[0], drop_ids[1]);
+
+        let shared_pool = Arc::new(pool.clone());
+        let links = SharePgRepository::new(shared_pool.clone());
+        let drops = ShareDropPgRepository::new(shared_pool.clone());
+        let policies = LinkPolicyPgRepository::new(shared_pool.clone());
+
+        // The owning tenant resolves its token; the other tenant gets the
+        // same NotFound as for a token nobody has; no tenant, nothing.
+        let found = tenant_context::scope(a, links.find_share_by_token(&tok_a))
+            .await
+            .expect("tenant A resolves its own token");
+        assert!(found.is_drop());
+        for outcome in [
+            tenant_context::scope(b, links.find_share_by_token(&tok_a)).await,
+            tenant_context::scope(b, links.find_share_by_token("no-such-token")).await,
+            links.find_share_by_token(&tok_a).await,
+        ] {
+            assert_eq!(
+                outcome.expect_err("not this tenant's").kind,
+                ErrorKind::NotFound
+            );
+        }
+
+        // The audit lookup sees the owner only from a platform scope.
+        assert_eq!(
+            tenant_context::platform_scope(links.tenant_of_token(&tok_a))
+                .await
+                .unwrap(),
+            Some(a.0)
+        );
+        assert_eq!(
+            tenant_context::scope(b, links.tenant_of_token(&tok_a))
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A drop's room can be taken only from its own tenant, and only
+        // once: the cap is one file.
+        assert!(
+            !tenant_context::scope(b, drops.reserve(drop_a, 10))
+                .await
+                .unwrap()
+        );
+        assert!(
+            tenant_context::scope(a, drops.reserve(drop_a, 10))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !tenant_context::scope(a, drops.reserve(drop_a, 10))
+                .await
+                .unwrap()
+        );
+        // ...and tenant B's own link was not touched by any of it.
+        let b_files: i32 = sqlx::query_scalar(
+            "SELECT files_received FROM storage.share_drops WHERE share_id = $1",
+        )
+        .bind(drop_b)
+        .fetch_one(&owner)
+        .await
+        .unwrap();
+        assert_eq!(b_files, 0);
+
+        // A tenant's link policy is its own.
+        let strict = LinkPolicy {
+            links_enabled: true,
+            drops_enabled: false,
+            require_password: true,
+            max_expiry_days: Some(7),
+        };
+        tenant_context::scope(a, policies.set(strict, Uuid::new_v4()))
+            .await
+            .expect("tenant A sets its policy");
+        assert_eq!(
+            tenant_context::scope(a, policies.get()).await.unwrap(),
+            Some(strict)
+        );
+        assert_eq!(
+            tenant_context::scope(b, policies.get()).await.unwrap(),
+            None
+        );
+
+        // Limits cannot be attached to another tenant's link, even by the
+        // owner role: the foreign key carries the tenant.
+        let crossed =
+            sqlx::query("UPDATE storage.share_drops SET tenant_id = $2 WHERE share_id = $1")
+                .bind(drop_a)
+                .bind(b.0)
+                .execute(&owner)
+                .await;
+        assert!(
+            crossed.is_err(),
+            "a drop's limits must stay in its link's tenant"
+        );
+    }
+
     pools.primary.close().await;
     pools.maintenance.close().await;
     owner.close().await;

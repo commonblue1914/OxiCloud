@@ -128,12 +128,7 @@ impl From<JwtClaims> for TokenClaims {
             scope: claims.scope,
             // A present-but-unparseable `tid` must not read as the default
             // tenant: it maps to the nil tenant, which no request runs for.
-            tenant_id: match claims.tid.as_deref() {
-                None => crate::domain::entities::tenant::DEFAULT_TENANT_ID,
-                Some(t) => crate::domain::entities::tenant::TenantId(
-                    uuid::Uuid::parse_str(t).unwrap_or_else(|_| uuid::Uuid::nil()),
-                ),
-            },
+            tenant_id: crate::common::tenant_context::tenant_of_claim(claims.tid.as_deref()),
         }
     }
 }
@@ -258,17 +253,13 @@ impl TokenServicePort for JwtTokenService {
         // tenant's hostname can only mint for that tenant. Multi-tenant
         // mode refuses to mint outside a tenant scope rather than issue a
         // token that would read as the default tenant's.
-        let tid = match crate::common::tenant_context::current() {
-            Some(t) if t.is_default() => None,
-            Some(t) => Some(t.to_string()),
-            None => {
-                return Err(DomainError::new(
-                    ErrorKind::InternalError,
-                    "TokenService",
-                    "refusing to mint a token outside a tenant scope",
-                ));
-            }
-        };
+        let tid = crate::common::tenant_context::claim_for_minting().map_err(|_| {
+            DomainError::new(
+                ErrorKind::InternalError,
+                "TokenService",
+                "refusing to mint a token outside a tenant scope",
+            )
+        })?;
 
         // Log information for debugging
         tracing::debug!(

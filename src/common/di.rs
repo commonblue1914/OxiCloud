@@ -1301,6 +1301,15 @@ impl AppServiceFactory {
             // create/delete of a share drops the sharer's cached search
             // pages (2026-07-26). `None` when search is disabled.
             search_service.clone(),
+            Arc::new(
+                crate::application::services::link_policy_service::LinkPolicyService::new(
+                    Arc::new(
+                        crate::infrastructure::repositories::pg::link_policy_pg_repository::LinkPolicyPgRepository::new(
+                            db_pool.clone(),
+                        ),
+                    ),
+                ),
+            ),
         ));
 
         tracing::info!("File sharing service initialized");

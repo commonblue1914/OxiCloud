@@ -1831,6 +1831,15 @@ pub struct RateLimitConfig {
     pub delta_upload_max_requests: u32,
     /// Delta-upload window in seconds (default: 60).
     pub delta_upload_window_secs: u64,
+
+    // ── Anonymous uploads ────────────────────────────────────────────
+    /// Max uploads through one upload-only public link per client IP per
+    /// window (default: 30). Keyed on IP AND link, so one busy link does
+    /// not spend another's budget. `OXICLOUD_RATE_LIMIT_DROP_MAX`.
+    pub drop_max_requests: u32,
+    /// Window for the drop limiter, seconds (default: 60).
+    /// `OXICLOUD_RATE_LIMIT_DROP_WINDOW_SECS`.
+    pub drop_window_secs: u64,
 }
 
 impl Default for RateLimitConfig {
@@ -1852,6 +1861,8 @@ impl Default for RateLimitConfig {
             user_profile_window_secs: 60,
             delta_upload_max_requests: 240,
             delta_upload_window_secs: 60,
+            drop_max_requests: 30,
+            drop_window_secs: 60,
         }
     }
 }
@@ -3914,6 +3925,11 @@ pub struct AppConfig {
     /// `OXICLOUD_REUSE_PORT` — set `SO_REUSEPORT` on the listener so
     /// several processes can bind the same port (rolling restarts).
     pub reuse_port: bool,
+    /// Per-file size cap of an upload-only public link whose creator set
+    /// none (default: 100 MiB). `OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES`.
+    /// A link always has a per-file cap: an anonymous door without one
+    /// is bounded only by the quotas behind it.
+    pub drop_default_max_file_bytes: u64,
     /// Video thumbnail (ffmpeg) extraction knobs.
     pub video_thumbnails: VideoThumbnailConfig,
     /// Tokio runtime pool sizing.
@@ -4152,6 +4168,7 @@ impl Default for AppConfig {
             webhook: WebhookConfig::default(),
             jobs_notify: JobsNotifyConfig::default(),
             reuse_port: false,
+            drop_default_max_file_bytes: 100 * 1024 * 1024,
             video_thumbnails: VideoThumbnailConfig::default(),
             runtime: RuntimeConfig::default(),
         }
@@ -4663,6 +4680,22 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.auth.rate_limit.delta_upload_window_secs = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_DROP_MAX").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.auth.rate_limit.drop_max_requests = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_RATE_LIMIT_DROP_WINDOW_SECS").map(|v| v.parse::<u64>())
+            && let Ok(val) = v
+        {
+            config.auth.rate_limit.drop_window_secs = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES").map(|v| v.parse::<u64>())
+            && let Ok(val) = v
+            && val > 0
+        {
+            config.drop_default_max_file_bytes = val;
         }
         if let Ok(v) = env::var("OXICLOUD_LOCKOUT_MAX_FAILURES").map(|v| v.parse::<u32>())
             && let Ok(val) = v

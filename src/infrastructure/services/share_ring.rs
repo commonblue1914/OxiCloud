@@ -44,6 +44,7 @@ use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, deco
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::domain::entities::tenant::TenantId;
 use crate::domain::errors::DomainError;
 
 /// Cookie name. Deliberately NOT `oxicloud_access`: that cookie is `Path=/`,
@@ -89,6 +90,13 @@ struct RingClaims {
     shares: Vec<Uuid>,
     exp: i64,
     iat: i64,
+    /// The tenant whose links this ring holds — the tenant of the
+    /// hostname it was minted on. Same convention as the access token's
+    /// `tid` (`common::tenant_context::claim_for_minting`): absent means
+    /// the default tenant, so rings minted before multi-tenancy, and every
+    /// ring of a single-tenant server, keep their meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tid: Option<String>,
 }
 
 /// What a valid ring carries.
@@ -98,11 +106,20 @@ pub struct Ring {
     pub visitor_id: Uuid,
     /// Unlocked shares, oldest first.
     pub shares: Vec<Uuid>,
+    /// The tenant the ring was minted for. [`verify`] only proves the
+    /// signature; whoever reads a ring off a request must also check
+    /// `tenant_context::admits(ring.tenant_id)`, exactly as
+    /// `JwtService::validate_token` does for an access token. The secret
+    /// is instance-wide, so without that check a ring from tenant A's
+    /// hostname would be a valid credential on tenant B's.
+    pub tenant_id: TenantId,
 }
 
-/// Mint a ring holding `shares` (already capped by the caller via [`append`]).
+/// Mint a ring for `tenant` holding `shares` (already capped by the caller
+/// via [`append`]).
 pub fn issue(
     secret: &str,
+    tenant: TenantId,
     visitor_id: Uuid,
     shares: &[Uuid],
     ttl_secs: i64,
@@ -120,6 +137,7 @@ pub fn issue(
         shares: shares.to_vec(),
         exp: now + ttl_secs,
         iat: now,
+        tid: (!tenant.is_default()).then(|| tenant.to_string()),
     };
     encode(
         &Header::default(),
@@ -158,6 +176,7 @@ pub fn verify(secret: &str, jwt: &str) -> Option<Ring> {
     Some(Ring {
         visitor_id: data.claims.vid,
         shares: data.claims.shares,
+        tenant_id: crate::common::tenant_context::tenant_of_claim(data.claims.tid.as_deref()),
     })
 }
 
@@ -170,13 +189,20 @@ pub fn verify(secret: &str, jwt: &str) -> Option<Ring> {
 /// Already-present ids move to the newest position instead of duplicating, so
 /// re-opening a link refreshes its place in the eviction order rather than
 /// consuming another slot.
+///
+/// A ring minted for ANOTHER tenant is unreadable here too: its links are
+/// not carried into this tenant's ring, and its visitor id is not reused,
+/// so nothing correlates a visitor across tenants.
 pub fn append(
     secret: &str,
+    tenant: TenantId,
     existing: Option<&str>,
     share_id: Uuid,
     ttl_secs: i64,
 ) -> Result<String, DomainError> {
-    let held = existing.and_then(|jwt| verify(secret, jwt));
+    let held = existing
+        .and_then(|jwt| verify(secret, jwt))
+        .filter(|ring| ring.tenant_id == tenant);
 
     // Keep the visitor id across appends so one person's requests stay
     // correlatable in logs as they unlock more links. A ring that could not
@@ -193,7 +219,7 @@ pub fn append(
     let overflow = shares.len().saturating_sub(MAX_RING_SIZE);
     shares.drain(..overflow);
 
-    issue(secret, visitor_id, &shares, ttl_secs)
+    issue(secret, tenant, visitor_id, &shares, ttl_secs)
 }
 
 /// Find the ring token in a `Cookie:` header value.
@@ -228,6 +254,48 @@ mod tests {
 
     const SECRET: &str = "test-secret-do-not-use-in-prod-minimum-32-chars";
     const TTL: i64 = 3600;
+    const T: TenantId = crate::domain::entities::tenant::DEFAULT_TENANT_ID;
+
+    fn other_tenant() -> TenantId {
+        TenantId(Uuid::from_u128(0xA11CE))
+    }
+
+    /// The ring names the tenant it was minted for; the default tenant is
+    /// written as "absent", so a ring from before multi-tenancy still
+    /// reads as the default tenant's.
+    #[test]
+    fn a_ring_carries_its_tenant() {
+        let a = Uuid::new_v4();
+        let jwt = issue(SECRET, other_tenant(), Uuid::new_v4(), &[a], TTL).unwrap();
+        assert_eq!(verify(SECRET, &jwt).unwrap().tenant_id, other_tenant());
+
+        let jwt = issue(SECRET, T, Uuid::new_v4(), &[a], TTL).unwrap();
+        assert_eq!(verify(SECRET, &jwt).unwrap().tenant_id, T);
+        let payload = jwt.split('.').nth(1).unwrap();
+        use base64::Engine;
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("tid"));
+    }
+
+    /// Opening a link on tenant B while holding tenant A's ring starts a
+    /// fresh ring: A's links are not carried over (they would be granted
+    /// nothing there, but they have no business in B's cookie) and the
+    /// visitor id is new, so the two visits cannot be correlated.
+    #[test]
+    fn append_does_not_carry_another_tenants_ring() {
+        let a_share = Uuid::new_v4();
+        let b_share = Uuid::new_v4();
+        let ring_a = append(SECRET, T, None, a_share, TTL).unwrap();
+        let vid_a = verify(SECRET, &ring_a).unwrap().visitor_id;
+
+        let ring_b = append(SECRET, other_tenant(), Some(&ring_a), b_share, TTL).unwrap();
+        let read = verify(SECRET, &ring_b).unwrap();
+        assert_eq!(read.tenant_id, other_tenant());
+        assert_eq!(read.shares, vec![b_share]);
+        assert_ne!(read.visitor_id, vid_a);
+    }
 
     /// Most assertions care only about the share list.
     fn shares_of(jwt: &str) -> Option<Vec<Uuid>> {
@@ -238,7 +306,7 @@ mod tests {
     fn a_ring_round_trips() {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        let jwt = issue(SECRET, Uuid::new_v4(), &[a, b], TTL).unwrap();
+        let jwt = issue(SECRET, T, Uuid::new_v4(), &[a, b], TTL).unwrap();
         assert_eq!(shares_of(&jwt), Some(vec![a, b]));
     }
 
@@ -247,10 +315,10 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
 
-        let first = append(SECRET, None, a, TTL).unwrap();
+        let first = append(SECRET, T, None, a, TTL).unwrap();
         assert_eq!(shares_of(&first), Some(vec![a]));
 
-        let second = append(SECRET, Some(&first), b, TTL).unwrap();
+        let second = append(SECRET, T, Some(&first), b, TTL).unwrap();
         assert_eq!(shares_of(&second), Some(vec![a, b]));
     }
 
@@ -258,10 +326,10 @@ mod tests {
     /// their requests could not be correlated in logs across a visit.
     #[test]
     fn the_visitor_id_survives_appends() {
-        let first = append(SECRET, None, Uuid::new_v4(), TTL).unwrap();
+        let first = append(SECRET, T, None, Uuid::new_v4(), TTL).unwrap();
         let vid = verify(SECRET, &first).unwrap().visitor_id;
 
-        let second = append(SECRET, Some(&first), Uuid::new_v4(), TTL).unwrap();
+        let second = append(SECRET, T, Some(&first), Uuid::new_v4(), TTL).unwrap();
         assert_eq!(verify(SECRET, &second).unwrap().visitor_id, vid);
     }
 
@@ -272,9 +340,9 @@ mod tests {
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
 
-        let r = append(SECRET, None, a, TTL).unwrap();
-        let r = append(SECRET, Some(&r), b, TTL).unwrap();
-        let r = append(SECRET, Some(&r), a, TTL).unwrap();
+        let r = append(SECRET, T, None, a, TTL).unwrap();
+        let r = append(SECRET, T, Some(&r), b, TTL).unwrap();
+        let r = append(SECRET, T, Some(&r), a, TTL).unwrap();
 
         assert_eq!(shares_of(&r), Some(vec![b, a]));
     }
@@ -287,7 +355,7 @@ mod tests {
 
         let mut ring = None;
         for id in &ids {
-            ring = Some(append(SECRET, ring.as_deref(), *id, TTL).unwrap());
+            ring = Some(append(SECRET, T, ring.as_deref(), *id, TTL).unwrap());
         }
 
         let held = shares_of(ring.as_deref().unwrap()).unwrap();
@@ -303,6 +371,7 @@ mod tests {
     fn a_foreign_signature_is_rejected() {
         let jwt = issue(
             "some-other-secret-at-least-32-bytes-long!!",
+            T,
             Uuid::new_v4(),
             &[Uuid::new_v4()],
             TTL,
@@ -341,7 +410,7 @@ mod tests {
 
     #[test]
     fn an_expired_ring_is_rejected() {
-        let jwt = issue(SECRET, Uuid::new_v4(), &[Uuid::new_v4()], -10).unwrap();
+        let jwt = issue(SECRET, T, Uuid::new_v4(), &[Uuid::new_v4()], -10).unwrap();
         assert_eq!(verify(SECRET, &jwt), None);
     }
 
@@ -350,7 +419,7 @@ mod tests {
     #[test]
     fn append_treats_an_unreadable_ring_as_empty() {
         let a = Uuid::new_v4();
-        let fresh = append(SECRET, Some("not.a.jwt"), a, TTL).unwrap();
+        let fresh = append(SECRET, T, Some("not.a.jwt"), a, TTL).unwrap();
         assert_eq!(shares_of(&fresh), Some(vec![a]));
     }
 

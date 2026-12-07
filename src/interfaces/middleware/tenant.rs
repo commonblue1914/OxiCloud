@@ -175,7 +175,7 @@ impl HttpBody for TenantScopedBody {
 /// request's tenant: it reads and writes only through row-level-security
 /// tables and the tenant-routed blob backend, and holds no process-wide
 /// cache keyed without the tenant. A surface NOT listed — WebDAV, CalDAV,
-/// CardDAV, the Nextcloud API, WOPI, the message bus, public links, search,
+/// CardDAV, the Nextcloud API, WOPI, the message bus, search,
 /// dedup probes, batch/ZIP, instance settings — has at least one
 /// process-wide index, cache or credential type that is not tenant-aware
 /// yet, so it stays off until it is fixed and added here with a test.
@@ -202,7 +202,6 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
             "/wopi",
             "/.well-known",
             "/magic",
-            "/s",
         ];
         let door = PROTOCOL_DOORS
             .iter()
@@ -231,6 +230,20 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
             || under("/api/admin/tenant");
     }
 
+    // Public links (M2 phase C). `/api/s/{token}` is the visitor's door:
+    // exactly the token landing, the password check and the drop upload.
+    // The token resolves under the request tenant's row-level security,
+    // and the credentials it hands out name that tenant
+    // (`share_ring`, `share_unlock_cookie`). Listed verb by verb so a
+    // route added under `/api/s` later is not open here by accident.
+    if let Some(rest) = path.strip_prefix("/api/s/") {
+        return match rest.split('/').collect::<Vec<_>>().as_slice() {
+            [token] if !token.is_empty() => method == Method::GET || method == Method::HEAD,
+            [token, "verify" | "upload"] if !token.is_empty() => method == Method::POST,
+            _ => false,
+        };
+    }
+
     const ALLOWED: &[&str] = &[
         // Session lifecycle. Every token minted here carries the tenant.
         "/api/auth/login",
@@ -256,6 +269,11 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
         // Sharing with another account of the same tenant.
         "/api/grants",
         "/api/users",
+        // Public links and drops the tenant's users manage (M2 phase C).
+        // `storage.shares` and the drop tables are tenant-scoped; whether a
+        // tenant allows links at all is its own policy, enforced in
+        // `ShareService` (off until the tenant's administrator enables it).
+        "/api/shares",
     ];
     if ALLOWED.iter().any(|p| under(p)) {
         // Content-hash lookups are an existence oracle; kept off.
@@ -316,7 +334,17 @@ mod tests {
             (Method::GET, "/api/dedup/check/abc"),
             (Method::GET, "/api/files/by-hash/abc"),
             (Method::GET, "/api/batch/download"),
-            (Method::GET, "/api/s/token"),
+            // Under the public-link door only the three operations are
+            // open; nothing else, and never with another verb.
+            (Method::GET, "/api/s"),
+            (Method::POST, "/api/s/token"),
+            (Method::DELETE, "/api/s/token"),
+            (Method::GET, "/api/s/token/verify"),
+            (Method::GET, "/api/s/token/upload"),
+            (Method::PUT, "/api/s/token/upload"),
+            (Method::GET, "/api/s/token/zip"),
+            (Method::POST, "/api/s/token/upload/extra"),
+            (Method::POST, "/s/token"),
             (Method::GET, "/api/rt/ws"),
             (Method::POST, "/api/rt/ticket"),
             (Method::POST, "/api/auth/register"),
@@ -334,6 +362,42 @@ mod tests {
                 !multi_tenant_route_allowed(&m, p, DEFAULT_TENANT_ID),
                 "{m} {p}"
             );
+        }
+    }
+
+    /// M2 phase C: public links and drops are served for every tenant.
+    /// M1 refused the whole surface (`GET /api/s/token` was in the list
+    /// above); what replaced that refusal is the tenant binding of the
+    /// token and of the visitor credentials, pinned in
+    /// `tests/multitenant/50_links_and_drops.hurl`.
+    #[test]
+    fn the_public_link_door_is_open_to_every_tenant() {
+        for t in [other(), DEFAULT_TENANT_ID] {
+            assert!(multi_tenant_route_allowed(&Method::GET, "/api/s/token", t));
+            assert!(multi_tenant_route_allowed(
+                &Method::POST,
+                "/api/s/token/verify",
+                t
+            ));
+            assert!(multi_tenant_route_allowed(
+                &Method::POST,
+                "/api/s/token/upload",
+                t
+            ));
+            assert!(multi_tenant_route_allowed(&Method::POST, "/api/shares", t));
+            assert!(multi_tenant_route_allowed(
+                &Method::DELETE,
+                "/api/shares/1",
+                t
+            ));
+            // The SPA's landing page for a link.
+            assert!(multi_tenant_route_allowed(&Method::GET, "/s/token", t));
+            // A tenant's administrators set their own link policy.
+            assert!(multi_tenant_route_allowed(
+                &Method::PUT,
+                "/api/admin/tenant/link-policy",
+                t
+            ));
         }
     }
 

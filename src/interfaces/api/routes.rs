@@ -200,9 +200,33 @@ pub fn create_public_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<Ap
             )
             .with_state(share_service);
 
+        // The upload-only door. Its own router because it needs the whole
+        // `AppState` (the ingest pipeline), not just the share service.
+        // The limiter runs before the handler reads any of the body.
+        let drop_limiter = Arc::new(RateLimiter::new(
+            rl.drop_max_requests,
+            rl.drop_window_secs,
+            100_000,
+        ));
+        let public_share_router = public_share_router.merge(
+            GatedRouter::new()
+                .route(
+                    "/{token}/upload",
+                    post(share_handler::upload_to_drop)
+                        .policy(PUBLIC_SCOPELESS)
+                        .layer(axum::middleware::from_fn_with_state(
+                            drop_limiter,
+                            crate::interfaces::middleware::rate_limit::rate_limit_share_drop,
+                        )),
+                )
+                .with_state(app_state.clone()),
+        );
+
         // `/s/{token}` and `/s/{token}/verify` are all that remain of the
-        // public-share API. They are a LOGIN METHOD: they resolve the token,
+        // public-share READ API. They are a LOGIN METHOD: they resolve the token,
         // enforce the password gate, and issue the `oxi_shares` ring cookie.
+        // (`/s/{token}/upload` is the one thing an upload-only link can do,
+        // and it issues nothing.)
         // Everything a visitor does afterwards — browsing, thumbnails,
         // downloads, zips — goes through the ordinary `/api/folders/*` and
         // `/api/files/*` routes, authorized by the ReBAC grant the share

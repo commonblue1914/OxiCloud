@@ -143,6 +143,8 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("auth", "OXICLOUD_OIDC_SCOPES"),
     ("auth", "OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_MAX"),
     ("auth", "OXICLOUD_RATE_LIMIT_DELTA_UPLOAD_WINDOW_SECS"),
+    ("auth", "OXICLOUD_RATE_LIMIT_DROP_MAX"),
+    ("auth", "OXICLOUD_RATE_LIMIT_DROP_WINDOW_SECS"),
     ("auth", "OXICLOUD_RATE_LIMIT_LOGIN_MAX"),
     ("auth", "OXICLOUD_RATE_LIMIT_LOGIN_WINDOW_SECS"),
     ("auth", "OXICLOUD_RATE_LIMIT_REFRESH_MAX"),
@@ -201,6 +203,7 @@ pub const KNOWN: &[(&str, &str)] = &[
         "OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS",
     ),
     // ── [features] ─────────────────────────────────────────────────────────
+    ("features", "OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES"),
     ("features", "OXICLOUD_CONTENT_INDEX_DIR"),
     ("features", "OXICLOUD_CONTENT_INDEX_FLUSH_MS"),
     ("features", "OXICLOUD_CONTENT_INDEX_MAX_FILE_BYTES"),

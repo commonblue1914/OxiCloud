@@ -4529,6 +4529,102 @@
         }
       }
     },
+    "/api/admin/tenant/link-policy": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "get_link_policy",
+        "responses": {
+          "200": {
+            "description": "This tenant's public-link policy (the default for the server's mode if none was set)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkPolicyDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      },
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "set_link_policy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkPolicyDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Policy replaced. Takes effect at once for new links, existing links and open visitor sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkPolicyDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "max_expiry_days out of range",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
     "/api/admin/tenant/storage": {
       "get": {
         "tags": [
@@ -16968,6 +17064,119 @@
         }
       }
     },
+    "/api/s/{token}/upload": {
+      "post": {
+        "tags": [
+          "shares"
+        ],
+        "summary": "Upload one file through an upload-only link",
+        "description": "`multipart/form-data` with one `file` part. The answer says the file\nwas received and how large it was, and nothing else: not the name it\nwas stored under, not an id. A name already taken in the folder is\nrenamed; nothing is ever overwritten.\n\nReachable with NO credential at all.",
+        "operationId": "upload_to_drop",
+        "parameters": [
+          {
+            "name": "token",
+            "in": "path",
+            "description": "Share token of an upload-only link",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "One `file` part",
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "File received",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DropReceiptDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No file part, or a file name that cannot be stored",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The link has a password: POST /api/s/{token}/verify first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No upload-only link with this token here",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "Link expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "File larger than the link accepts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many uploads from this address through this link"
+          },
+          "507": {
+            "description": "No room: the link's caps or the storage quotas behind it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-oxicloud-policy": {
+          "principal": "public",
+          "role": null,
+          "scope": "none"
+        }
+      }
+    },
     "/api/s/{token}/verify": {
       "post": {
         "tags": [
@@ -20686,11 +20895,45 @@
             "description": "Optional cap on content downloads. Omit or `null` for unlimited.",
             "minimum": 0
           },
+          "max_file_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Upload-only links: largest single file, bytes. Omit for the\nserver's default (`OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES`).",
+            "minimum": 0
+          },
+          "max_files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Upload-only links: cap on the number of files received.",
+            "minimum": 0
+          },
+          "max_total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Upload-only links: cap on everything received, bytes.",
+            "minimum": 0
+          },
           "password": {
             "type": [
               "string",
               "null"
             ]
+          },
+          "permission": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`read` (the default) or `upload_only`. Fixed at creation: a link\nnever changes kind, so a URL handed out for uploads can never\nstart serving the folder's content."
           }
         }
       },
@@ -22081,6 +22324,25 @@
             "type": "boolean",
             "description": "Requires every anonymous link in this drive to carry a password.\nEnforced at `share_service::create_shared_link`; the corresponding\nstate is `storage.shares.password_hash IS NOT NULL`.",
             "default": false
+          }
+        }
+      },
+      "DropReceiptDto": {
+        "type": "object",
+        "description": "What a successful drop upload answers.\n\nDeliberately nothing about the stored file: not its id, and not its\nname. A name collision is resolved by renaming, and echoing\n`report (2).pdf` would tell the visitor that `report.pdf` already\nexists in a folder they may not look into.",
+        "required": [
+          "received",
+          "size"
+        ],
+        "properties": {
+          "received": {
+            "type": "boolean"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes the server stored for this upload.",
+            "minimum": 0
           }
         }
       },
@@ -23844,6 +24106,39 @@
             ]
           }
         }
+      },
+      "LinkPolicyDto": {
+        "type": "object",
+        "description": "What a tenant allows its users to do with public links. Read and\nwritten whole: a `PUT` replaces every field.",
+        "required": [
+          "links_enabled",
+          "drops_enabled",
+          "require_password"
+        ],
+        "properties": {
+          "drops_enabled": {
+            "type": "boolean",
+            "description": "Upload-only links (drops). Has effect only with `links_enabled`."
+          },
+          "links_enabled": {
+            "type": "boolean",
+            "description": "Public links may be created and existing ones open. `false` closes\nevery link of the tenant at once; they are kept, not deleted."
+          },
+          "max_expiry_days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "A link must expire within this many days. `null` = no cap.",
+            "minimum": 0
+          },
+          "require_password": {
+            "type": "boolean",
+            "description": "Every new link needs a password, and one cannot be removed."
+          }
+        },
+        "additionalProperties": false
       },
       "LocaleDto": {
         "type": "object",
@@ -26879,6 +27174,57 @@
           }
         }
       },
+      "ShareDropDto": {
+        "type": "object",
+        "description": "Limits of an upload-only link (a drop).",
+        "required": [
+          "max_file_bytes"
+        ],
+        "properties": {
+          "bytes_received": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Bytes received so far. Shown to the link's owner only: a visitor\nlearns nothing about what others uploaded, not even how much.",
+            "minimum": 0
+          },
+          "files_received": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Files received so far. Owner only, like `bytes_received`.",
+            "minimum": 0
+          },
+          "max_file_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Largest single file the link accepts, bytes.",
+            "minimum": 0
+          },
+          "max_files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Cap on the number of files received. `null` = none of its own.",
+            "minimum": 0
+          },
+          "max_total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cap on everything received through the link, bytes. `null` = none\nof its own; the drive, user and organisation quotas still apply.",
+            "minimum": 0
+          }
+        }
+      },
       "ShareDto": {
         "type": "object",
         "required": [
@@ -26891,7 +27237,8 @@
           "created_at",
           "created_by",
           "access_count",
-          "download_count"
+          "download_count",
+          "permission"
         ],
         "properties": {
           "access_count": {
@@ -26946,8 +27293,23 @@
             "description": "`None` = unlimited.",
             "minimum": 0
           },
+          "permission": {
+            "type": "string",
+            "description": "`read` (view and download) or `upload_only` (a drop: the visitor\nmay add files to the folder and can see nothing in it)."
+          },
           "token": {
             "type": "string"
+          },
+          "upload": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ShareDropDto",
+                "description": "The limits of an upload-only link. Absent on a `read` link."
+              }
+            ]
           },
           "url": {
             "type": "string"
@@ -28140,6 +28502,33 @@
             ],
             "format": "int32",
             "description": "Absent leaves the cap alone; `null` removes it; a number sets it.",
+            "minimum": 0
+          },
+          "max_file_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Upload-only links: new per-file cap, bytes. Absent leaves it alone.",
+            "minimum": 0
+          },
+          "max_files": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Upload-only links. Absent leaves it alone; `null` removes the cap.",
+            "minimum": 0
+          },
+          "max_total_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Upload-only links. Absent leaves it alone; `null` removes the cap.",
             "minimum": 0
           },
           "password": {

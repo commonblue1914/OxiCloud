@@ -4,7 +4,10 @@ use thiserror::Error;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
+use crate::application::ports::link_policy_ports::LinkPolicy;
+use crate::application::services::link_policy_service::LinkPolicyService;
 use crate::application::services::search_service::SearchService;
+use crate::common::tenant_context;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::{Permission, Resource, Role, Subject};
@@ -31,7 +34,7 @@ use crate::{
         config::AppConfig,
         errors::{DomainError, ErrorKind},
     },
-    domain::entities::share::{Share, ShareItemType},
+    domain::entities::share::{DropLimits, Share, ShareItemType, SharePermission},
 };
 
 #[derive(Debug, Error)]
@@ -109,6 +112,34 @@ pub struct ShareService {
     /// still get stale-until-TTL for now (would need a per-resource
     /// invalidation index; deferred).
     search: Option<Arc<SearchService>>,
+    /// The tenant's link policy (M2 phase C): consulted when a link is
+    /// made or changed AND every time one is opened.
+    link_policy: Arc<LinkPolicyService>,
+}
+
+/// What a link must satisfy where it lives: the tenant's policy and the
+/// drive's, the stricter of each.
+struct LinkRules {
+    require_password: bool,
+    max_days: Option<u32>,
+}
+
+/// Which anonymous door a token came through, for the audit line.
+#[derive(Debug, Clone, Copy)]
+pub enum LinkDoor {
+    Open,
+    Verify,
+    Upload,
+}
+
+impl LinkDoor {
+    fn as_str(self) -> &'static str {
+        match self {
+            LinkDoor::Open => "open",
+            LinkDoor::Verify => "verify",
+            LinkDoor::Upload => "upload",
+        }
+    }
 }
 
 impl ShareService {
@@ -122,6 +153,7 @@ impl ShareService {
         password_hasher: Arc<Argon2PasswordHasher>,
         authorization: Arc<PgAclEngine>,
         search: Option<Arc<SearchService>>,
+        link_policy: Arc<LinkPolicyService>,
     ) -> Self {
         Self {
             base_url: config.base_url(),
@@ -134,7 +166,317 @@ impl ShareService {
             authorization,
             hash_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_HASHES)),
             search,
+            link_policy,
         }
+    }
+
+    /// The tenant link policy service this share service enforces.
+    pub fn link_policy(&self) -> &Arc<LinkPolicyService> {
+        &self.link_policy
+    }
+
+    /// The link's public URL on the hostname the request arrived on.
+    ///
+    /// In multi-tenant mode there is no one base URL: a link opens only
+    /// on its tenant's hostnames, so the URL handed out must be on one of
+    /// them, and the host this request was routed by is one by
+    /// construction (`middleware::tenant`). `None` on a single-tenant
+    /// install, where the configured base URL is already right.
+    pub fn url_on_host(&self, host: Option<&str>, token: &str) -> Option<String> {
+        if !tenant_context::is_multi_tenant() {
+            return None;
+        }
+        let host = host.map(str::trim).filter(|h| !h.is_empty())?;
+        let scheme = if self.base_url.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        Some(format!(
+            "{scheme}://{host}{}/s/{token}",
+            self.config.base_path
+        ))
+    }
+
+    /// The one answer for a token that does not open: unknown, another
+    /// tenant's, or closed by the tenant's policy. Same kind, same
+    /// message, so nothing in the response tells them apart; the audit
+    /// line says which it was.
+    fn unknown_token(token: &str) -> DomainError {
+        ShareServiceError::NotFound(format!("Share with token {token} not found")).into()
+    }
+
+    /// Resolve a link token for an anonymous door.
+    ///
+    /// Every public path goes through here (`/api/s/{token}`, `/verify`,
+    /// `/upload`), so the two rules that make a link the tenant's own hold
+    /// for all of them:
+    ///
+    /// * **Tenant isolation.** `storage.shares` is read under the request
+    ///   tenant's row-level security: a token of another tenant is not
+    ///   found, by the same query and with the same answer as a token
+    ///   that never existed.
+    /// * **Tenant policy.** A tenant that has links (or drops) switched
+    ///   off has no link that opens, including ones made earlier.
+    ///
+    /// Every refusal is audited as `share.access_rejected` with the real
+    /// reason: `unknown_token`, `token_of_other_tenant`,
+    /// `tenant_links_disabled` or `tenant_drops_disabled`.
+    pub async fn resolve_token(&self, token: &str, door: LinkDoor) -> Result<Share, DomainError> {
+        let share = match self.share_repository.find_share_by_token(token).await {
+            Ok(share) => share,
+            Err(e) if e.kind == ErrorKind::NotFound => {
+                self.audit_unresolved_token(token, door);
+                return Err(Self::unknown_token(token));
+            }
+            Err(e) => return Err(e),
+        };
+        let policy = self.link_policy.effective().await?;
+        let closed_by = if !policy.links_enabled {
+            Some("tenant_links_disabled")
+        } else if share.is_drop() && !policy.drops_enabled {
+            Some("tenant_drops_disabled")
+        } else {
+            None
+        };
+        if let Some(reason) = closed_by {
+            tracing::info!(
+                target: "audit",
+                event = "share.access_rejected",
+                reason = reason,
+                door = door.as_str(),
+                share_id = %share.id(),
+                tenant_id = %LinkPolicyService::tenant_for_audit(),
+                "👮🏻‍♂️ public link refused: closed by the tenant's link policy",
+            );
+            return Err(Self::unknown_token(token));
+        }
+        Ok(share)
+    }
+
+    /// Audit a token that did not resolve, saying whether it exists in
+    /// ANOTHER tenant.
+    ///
+    /// The lookup runs detached, in a platform scope, after the response
+    /// is already decided: its result cannot change what the caller gets,
+    /// and its duration cannot be observed in the response time. It is the
+    /// one deliberate cross-tenant read in this service, and all it
+    /// returns is a tenant id for the log. The token is a capability, so
+    /// only its first characters are logged.
+    fn audit_unresolved_token(&self, token: &str, door: LinkDoor) {
+        let prefix: String = token.chars().take(8).collect();
+        let here = LinkPolicyService::tenant_for_audit();
+        let door = door.as_str();
+        if !tenant_context::is_multi_tenant() {
+            tracing::info!(
+                target: "audit",
+                event = "share.access_rejected",
+                reason = "unknown_token",
+                door = door,
+                token_prefix = %prefix,
+                "👮🏻‍♂️ public link refused: no such token",
+            );
+            return;
+        }
+        let repo = self.share_repository.clone();
+        let token = token.to_string();
+        // Plain `tokio::spawn`, NOT `tenant_context::spawn`: the task must
+        // leave the request's tenant scope for the platform scope to apply.
+        tokio::spawn(tenant_context::platform_scope(async move {
+            match repo.tenant_of_token(&token).await {
+                Ok(Some(owner)) => tracing::info!(
+                    target: "audit",
+                    event = "share.access_rejected",
+                    reason = "token_of_other_tenant",
+                    door = door,
+                    token_prefix = %prefix,
+                    request_tenant = %here,
+                    share_tenant = %owner,
+                    "👮🏻‍♂️ public link refused: the token belongs to another tenant",
+                ),
+                Ok(None) => tracing::info!(
+                    target: "audit",
+                    event = "share.access_rejected",
+                    reason = "unknown_token",
+                    door = door,
+                    token_prefix = %prefix,
+                    request_tenant = %here,
+                    "👮🏻‍♂️ public link refused: no such token",
+                ),
+                Err(e) => tracing::warn!(
+                    target: "audit",
+                    event = "share.access_rejected",
+                    reason = "unresolved_token",
+                    door = door,
+                    token_prefix = %prefix,
+                    request_tenant = %here,
+                    error = %e,
+                    "👮🏻‍♂️ public link refused: token not found for this tenant (owner lookup failed)",
+                ),
+            }
+        }));
+    }
+
+    /// Whether this caller has satisfied the link's password: it has
+    /// none, or the caller holds an unlock cookie minted for this tenant,
+    /// this token and the password as it is NOW.
+    pub fn is_unlocked(&self, share: &Share, unlock_jwt: Option<&str>) -> bool {
+        let Some(hash) = share.password_hash() else {
+            return true;
+        };
+        let (Some(jwt), Some(tenant)) = (unlock_jwt, tenant_context::current()) else {
+            return false;
+        };
+        crate::infrastructure::services::share_unlock_cookie::verify_jwt(
+            &self.config.auth.jwt_secret,
+            tenant,
+            share.token(),
+            Some(hash),
+            jwt,
+        )
+    }
+
+    /// The tenant's and the drive's rules for a link on this item.
+    async fn link_rules(
+        &self,
+        policy: &LinkPolicy,
+        item_type: &ShareItemType,
+        item_uuid: Uuid,
+    ) -> Result<(crate::domain::entities::drive::DrivePolicies, LinkRules), DomainError> {
+        let policies = match item_type {
+            ShareItemType::File => self.drive_repository.get_policies_for_file(item_uuid).await,
+            ShareItemType::Folder => {
+                self.drive_repository
+                    .get_policies_for_folder(item_uuid)
+                    .await
+            }
+        }
+        .map_err(|e| ShareServiceError::Repository(e.to_string()))?;
+        let max_days = match (policy.max_expiry_days, policies.max_public_link_days) {
+            (Some(t), Some(d)) => Some(t.min(d)),
+            (t, d) => t.or(d),
+        };
+        let rules = LinkRules {
+            require_password: policy.require_password || policies.require_public_link_password,
+            max_days,
+        };
+        Ok((policies, rules))
+    }
+
+    /// Refuse an expiry later than the cap (or none at all, under a cap).
+    fn check_expiry_cap(
+        rules: &LinkRules,
+        requested: Option<chrono::DateTime<chrono::Utc>>,
+        caller_id: Uuid,
+        item_type: &'static str,
+        item_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let Some(cap_days) = rules.max_days else {
+            return Ok(());
+        };
+        // `None` expiry means never — the laxest possible value, so an
+        // uncapped request under a capped policy is always a refusal
+        // rather than "no expiry to compare".
+        let requested_secs = requested.map(|ts| ts.timestamp());
+        let cap_secs = chrono::Utc::now().timestamp() + i64::from(cap_days) * 86_400;
+        let over = match requested_secs {
+            None => true,
+            Some(ts) => ts > cap_secs,
+        };
+        if !over {
+            return Ok(());
+        }
+        tracing::info!(
+            target: "audit",
+            event = "drive.public_link_refused",
+            reason = "expiry_over_cap",
+            caller_id = %caller_id,
+            item_type = item_type,
+            item_id = %item_id,
+            cap_days = cap_days,
+            requested_expires_at = ?requested_secs,
+            "👮🏻‍♂️ public link refused: expiry exceeds the cap",
+        );
+        Err(DomainError::operation_not_supported(
+            "Drive",
+            format!("Public links here are capped at {cap_days} days."),
+        ))
+    }
+
+    fn refuse_passwordless(caller_id: Uuid, item_type: &'static str, item_id: Uuid) -> DomainError {
+        tracing::info!(
+            target: "audit",
+            event = "drive.public_link_refused",
+            reason = "password_required",
+            caller_id = %caller_id,
+            item_type = item_type,
+            item_id = %item_id,
+            "👮🏻‍♂️ public link refused: a password is required here",
+        );
+        // Same error shape as `refuse_public_links` — a client that
+        // handles one policy refusal handles all of them.
+        DomainError::operation_not_supported("Drive", "Public links here must have a password.")
+    }
+
+    /// The tenant-level gate on making (or keeping open) a link at all.
+    fn refuse_if_tenant_forbids(
+        policy: &LinkPolicy,
+        permission: SharePermission,
+        caller_id: Uuid,
+        item_id: &str,
+    ) -> Result<(), DomainError> {
+        let (reason, message) = if !policy.links_enabled {
+            (
+                "tenant_links_disabled",
+                "Public links are not enabled for this organisation.",
+            )
+        } else if permission == SharePermission::UploadOnly && !policy.drops_enabled {
+            (
+                "tenant_drops_disabled",
+                "Upload-only links are not enabled for this organisation.",
+            )
+        } else {
+            return Ok(());
+        };
+        tracing::info!(
+            target: "audit",
+            event = "share.rejected",
+            reason = reason,
+            caller_id = %caller_id,
+            item_id = %item_id,
+            tenant_id = %LinkPolicyService::tenant_for_audit(),
+            "👮🏻‍♂️ public-link creation refused by the tenant's link policy",
+        );
+        Err(DomainError::operation_not_supported("Share", message))
+    }
+
+    /// Validate a drop's limits as requested, filling in the default cap.
+    fn drop_limits_from(
+        &self,
+        max_file_bytes: Option<u64>,
+        max_total_bytes: Option<u64>,
+        max_files: Option<u32>,
+    ) -> Result<DropLimits, DomainError> {
+        let max_file_bytes = max_file_bytes.unwrap_or(self.config.drop_default_max_file_bytes);
+        if max_file_bytes == 0 || max_total_bytes == Some(0) || max_files == Some(0) {
+            return Err(ShareServiceError::Validation(
+                "max_file_bytes, max_total_bytes and max_files must be at least 1".to_string(),
+            )
+            .into());
+        }
+        if i64::try_from(max_file_bytes).is_err()
+            || max_total_bytes.is_some_and(|v| i64::try_from(v).is_err())
+            || max_files.is_some_and(|v| i32::try_from(v).is_err())
+        {
+            return Err(ShareServiceError::Validation("limit out of range".to_string()).into());
+        }
+        Ok(DropLimits {
+            max_file_bytes,
+            max_total_bytes,
+            max_files,
+            bytes_received: 0,
+            files_received: 0,
+        })
     }
 
     /// Verifies that the item to share exists
@@ -196,26 +538,27 @@ impl ShareService {
         Ok(share)
     }
 
-    /// `allow_password_protected = true` only after the caller's right to
-    /// bypass has been verified (e.g. via an unlock cookie).
+    /// The landing: resolve the token, apply expiry and the password gate.
     async fn fetch_share_resolved(
         &self,
         token: &str,
-        allow_password_protected: bool,
+        unlock_jwt: Option<&str>,
     ) -> Result<ShareDto, DomainError> {
-        let share = self
-            .share_repository
-            .find_share_by_token(token)
-            .await
-            .map_err(|e| {
-                ShareServiceError::NotFound(format!("Share with token {} not found: {}", token, e))
-            })?;
+        let share = self.resolve_token(token, LinkDoor::Open).await?;
+
+        // A landing, counted whether or not the password gate lets it
+        // further (as before). Detached: the count never gates the answer.
+        let repo = self.share_repository.clone();
+        let counted = token.to_string();
+        tenant_context::spawn(async move {
+            let _ = repo.increment_access_count(&counted).await;
+        });
 
         if share.is_expired() {
             return Err(ShareServiceError::Expired.into());
         }
 
-        if share.has_password() && !allow_password_protected {
+        if !self.is_unlocked(&share, unlock_jwt) {
             return Err(DomainError::new(
                 ErrorKind::AccessDenied,
                 "Share",
@@ -223,13 +566,21 @@ impl ShareService {
             ));
         }
 
-        Ok(ShareDto::from_entity(&share, &self.base_url))
+        Ok(ShareDto::from_entity(&share, &self.base_url).for_visitor())
     }
 
-    pub fn issue_unlock_jwt(&self, share_token: &str) -> Result<String, DomainError> {
+    /// Mint the unlock cookie for a link whose password was just verified.
+    /// Bound to the request's tenant and to the password as it is now
+    /// (`share_unlock_cookie`).
+    fn issue_unlock_jwt(&self, share: &Share) -> Result<String, DomainError> {
+        let tenant = tenant_context::current().ok_or_else(|| {
+            DomainError::internal_error("Share", "refusing to mint outside a tenant scope")
+        })?;
         crate::infrastructure::services::share_unlock_cookie::issue_jwt(
             &self.config.auth.jwt_secret,
-            share_token,
+            tenant,
+            share.token(),
+            share.password_hash(),
             crate::infrastructure::services::share_unlock_cookie::DEFAULT_TTL_SECS,
         )
     }
@@ -244,13 +595,21 @@ impl ShareService {
     ///
     /// `existing` is the caller's current ring cookie, if any, so that opening
     /// a second share keeps the first — one cookie, not one per share.
+    ///
+    /// The ring is minted for the REQUEST's tenant and honoured only there
+    /// (`middleware::auth::admit_ring`); outside a tenant scope nothing is
+    /// minted.
     pub fn grant_ring(
         &self,
         existing: Option<&str>,
         share_id: Uuid,
     ) -> Result<String, DomainError> {
+        let tenant = tenant_context::current().ok_or_else(|| {
+            DomainError::internal_error("ShareRing", "refusing to mint outside a tenant scope")
+        })?;
         crate::infrastructure::services::share_ring::append(
             &self.config.auth.jwt_secret,
+            tenant,
             existing,
             share_id,
             crate::infrastructure::services::share_ring::DEFAULT_TTL_SECS,
@@ -262,15 +621,53 @@ impl ShareService {
         token: &str,
         unlock_jwt: Option<&str>,
     ) -> Result<ShareDto, DomainError> {
-        let unlocked = match unlock_jwt {
-            Some(jwt) => crate::infrastructure::services::share_unlock_cookie::verify_jwt(
-                &self.config.auth.jwt_secret,
-                token,
-                jwt,
-            ),
-            None => false,
+        self.fetch_share_resolved(token, unlock_jwt).await
+    }
+
+    /// Check a link's password and, when it is right, mint the unlock
+    /// cookie that proves it. `None` for a link without a password.
+    pub async fn unlock_with_password(
+        &self,
+        token: &str,
+        password: &str,
+    ) -> Result<(ShareDto, Option<String>), DomainError> {
+        let share = self.resolve_token(token, LinkDoor::Verify).await?;
+
+        if share.is_expired() {
+            return Err(ShareServiceError::Expired.into());
+        }
+
+        let unlock = match share.password_hash() {
+            Some(hash) => {
+                // Bounded like hashing: verification costs the same Argon2
+                // memory, and this door is anonymous.
+                let _permit = self.hash_semaphore.acquire().await.map_err(|_| {
+                    DomainError::internal_error("ShareService", "Hash semaphore closed")
+                })?;
+                if !self.password_hasher.verify_password(password, hash).await? {
+                    tracing::info!(
+                        target: "audit",
+                        event = "share.access_rejected",
+                        reason = "bad_password",
+                        door = LinkDoor::Verify.as_str(),
+                        share_id = %share.id(),
+                        "👮🏻‍♂️ public link refused: wrong password",
+                    );
+                    return Err(DomainError::new(
+                        ErrorKind::AccessDenied,
+                        "Share",
+                        "Invalid share password",
+                    ));
+                }
+                Some(self.issue_unlock_jwt(&share)?)
+            }
+            None => None,
         };
-        self.fetch_share_resolved(token, unlocked).await
+
+        Ok((
+            ShareDto::from_entity(&share, &self.base_url).for_visitor(),
+            unlock,
+        ))
     }
 
     /// Enforce and consume one download for a token-authorized content fetch.
@@ -339,6 +736,35 @@ impl ShareUseCase for ShareService {
 
         let item_type = ShareItemType::try_from(dto.item_type.as_str())
             .map_err(|e| ShareServiceError::InvalidItemType(e.to_string()))?;
+        let permission = match dto.permission.as_deref() {
+            None => SharePermission::Read,
+            Some(p) => SharePermission::parse(p)
+                .map_err(|e| ShareServiceError::Validation(e.to_string()))?,
+        };
+        let is_drop = permission == SharePermission::UploadOnly;
+        if is_drop {
+            if item_type != ShareItemType::Folder {
+                return Err(ShareServiceError::Validation(
+                    "An upload-only link must be on a folder".to_string(),
+                )
+                .into());
+            }
+            if dto.max_downloads.is_some() {
+                return Err(ShareServiceError::Validation(
+                    "max_downloads does not apply to an upload-only link".to_string(),
+                )
+                .into());
+            }
+        } else if dto.max_file_bytes.is_some()
+            || dto.max_total_bytes.is_some()
+            || dto.max_files.is_some()
+        {
+            return Err(ShareServiceError::Validation(
+                "max_file_bytes, max_total_bytes and max_files apply to upload-only links"
+                    .to_string(),
+            )
+            .into());
+        }
 
         self.verify_item_exists(&dto.item_id, &item_type).await?;
 
@@ -350,19 +776,28 @@ impl ShareUseCase for ShareService {
         // `owner` and `editor` role_grants only. `require` returns
         // `not_found` on denial (anti-enum, matches the shape used
         // by every other share route). See `docs/plan/authz_audit/`.
-        let item_uuid_for_authz = Uuid::parse_str(&dto.item_id)
+        let item_uuid = Uuid::parse_str(&dto.item_id)
             .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
-        let resource_for_authz = match item_type {
-            ShareItemType::File => Resource::File(item_uuid_for_authz),
-            ShareItemType::Folder => Resource::Folder(item_uuid_for_authz),
+        let resource = match item_type {
+            ShareItemType::File => Resource::File(item_uuid),
+            ShareItemType::Folder => Resource::Folder(item_uuid),
         };
         self.authorization
-            .require(
-                Subject::User(user_id),
-                Permission::Share,
-                resource_for_authz,
-            )
+            .require(Subject::User(user_id), Permission::Share, resource)
             .await?;
+        // A drop writes into the folder on its creator's authority
+        // (`ShareDropService`), so the creator must hold that authority.
+        if is_drop {
+            self.authorization
+                .require(Subject::User(user_id), Permission::Create, resource)
+                .await?;
+        }
+
+        // The tenant's policy first (may this organisation have links at
+        // all?), then the drive's. Checked after AuthZ so a caller with no
+        // right to the item learns nothing about either.
+        let policy = self.link_policy.effective().await?;
+        Self::refuse_if_tenant_forbids(&policy, permission, user_id, &dto.item_id)?;
 
         // D5: `forbid_public_links` policy gate. The drive owner can
         // disable anonymous-link creation on every resource in their
@@ -371,17 +806,7 @@ impl ShareUseCase for ShareService {
         // the decision + audit + canonical error live on
         // `DrivePolicies::refuse_public_links` so every public-link entry
         // point (future NC OCS share, etc.) refuses with the same shape.
-        let item_uuid = Uuid::parse_str(&dto.item_id)
-            .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
-        let policies = match item_type {
-            ShareItemType::File => self.drive_repository.get_policies_for_file(item_uuid).await,
-            ShareItemType::Folder => {
-                self.drive_repository
-                    .get_policies_for_folder(item_uuid)
-                    .await
-            }
-        }
-        .map_err(|e| ShareServiceError::Repository(e.to_string()))?;
+        let (policies, rules) = self.link_rules(&policy, &item_type, item_uuid).await?;
         let item_type_str: &'static str = match item_type {
             ShareItemType::File => "file",
             ShareItemType::Folder => "folder",
@@ -393,7 +818,8 @@ impl ShareUseCase for ShareService {
         })?;
 
         // A link may exist (checked above) — now: may it be handed out
-        // without a secret, and may it outlive the drive's cap?
+        // without a secret, and may it outlive the cap? Each rule is the
+        // stricter of the tenant's and the drive's (`link_rules`).
         //
         // Refuse rather than clamp. The share dialog reads the drive's
         // effective policies and caps its own expiry picker, so the limit is
@@ -401,58 +827,16 @@ impl ShareUseCase for ShareService {
         // expires sooner than they asked for would be a dialog quietly
         // disagreeing with the person using it.
         //
-        // Creation-time only, like every other policy gate. Links minted
-        // before the policy tightened keep working — the consistency job
-        // reports them rather than this path revoking them.
-        if policies.require_public_link_password && dto.password.as_deref().unwrap_or("").is_empty()
-        {
-            tracing::info!(
-                target: "audit",
-                event = "drive.public_link_refused",
-                reason = "password_required",
-                caller_id = %user_id,
-                item_type = item_type_str,
-                item_id = %item_uuid,
-                "👮🏻‍♂️ public link refused: drive policy requires a password",
-            );
-            // Same error shape as `refuse_public_links` above — a client
-            // that handles one policy refusal handles all three.
-            return Err(crate::common::errors::DomainError::operation_not_supported(
-                "Drive",
-                "This drive requires public links to have a password.",
-            ));
+        // Links minted before a policy tightened keep working — the
+        // consistency job reports them rather than this path revoking them.
+        // (The tenant's `links_enabled` is the exception: it closes
+        // existing links too, see `resolve_token`.)
+        if rules.require_password && dto.password.as_deref().unwrap_or("").is_empty() {
+            return Err(Self::refuse_passwordless(user_id, item_type_str, item_uuid));
         }
+        Self::check_expiry_cap(&rules, dto.expires_at, user_id, item_type_str, item_uuid)?;
 
-        if let Some(cap_days) = policies.max_public_link_days {
-            // `None` expiry means never — the laxest possible value, so an
-            // uncapped request under a capped policy is always a refusal
-            // rather than "no expiry to compare".
-            let requested_secs = dto.expires_at.map(|ts| ts.timestamp());
-            let cap_secs = chrono::Utc::now().timestamp() + (cap_days as i64) * 86_400;
-            let over = match requested_secs {
-                None => true,
-                Some(ts) => ts > cap_secs,
-            };
-            if over {
-                tracing::info!(
-                    target: "audit",
-                    event = "drive.public_link_refused",
-                    reason = "expiry_over_cap",
-                    caller_id = %user_id,
-                    item_type = item_type_str,
-                    item_id = %item_uuid,
-                    cap_days = cap_days,
-                    requested_expires_at = ?requested_secs,
-                    "👮🏻‍♂️ public link refused: expiry exceeds the drive's cap",
-                );
-                return Err(crate::common::errors::DomainError::operation_not_supported(
-                    "Drive",
-                    format!("This drive caps public links at {cap_days} days."),
-                ));
-            }
-        }
-
-        let password_hash = match dto.password {
+        let password_hash = match dto.password.filter(|p| !p.is_empty()) {
             Some(p) => Some(self.hash_password_async(&p).await?),
             None => None,
         };
@@ -465,7 +849,24 @@ impl ShareUseCase for ShareService {
             password_hash,
         )
         .map_err(|e| ShareServiceError::Validation(e.to_string()))?
-        .with_max_downloads(dto.max_downloads);
+        .with_max_downloads(dto.max_downloads)
+        .with_permission(permission);
+
+        if is_drop {
+            // No grant: the token is given NO role on the folder, so the
+            // visitor credential opens nothing in it. The link's only
+            // power is `POST /api/s/{token}/upload`.
+            let limits =
+                self.drop_limits_from(dto.max_file_bytes, dto.max_total_bytes, dto.max_files)?;
+            let saved = self
+                .share_repository
+                .save_drop_share(&share, &limits, dto.expires_at)
+                .await?;
+            if let Some(search) = &self.search {
+                search.invalidate_for_user(user_id).await;
+            }
+            return Ok(ShareDto::from_entity(&saved, &self.base_url));
+        }
 
         let saved_share = self
             .share_repository
@@ -524,7 +925,7 @@ impl ShareUseCase for ShareService {
     }
 
     async fn get_shared_link_by_token(&self, token: &str) -> Result<ShareDto, DomainError> {
-        self.fetch_share_resolved(token, false).await
+        self.fetch_share_resolved(token, None).await
     }
 
     async fn get_shared_links_for_item(
@@ -560,8 +961,59 @@ impl ShareUseCase for ShareService {
     ) -> Result<ShareDto, DomainError> {
         // SECURITY: ownership-verified lookup — prevents IDOR
         let mut share = self.fetch_owned_share(id, requester_id).await?;
+        let is_drop = share.is_drop();
 
-        // Update password if provided (async, semaphore-bounded)
+        if is_drop && dto.max_downloads.is_some() {
+            return Err(ShareServiceError::Validation(
+                "max_downloads does not apply to an upload-only link".to_string(),
+            )
+            .into());
+        }
+        if !is_drop
+            && (dto.max_file_bytes.is_some()
+                || dto.max_total_bytes.is_some()
+                || dto.max_files.is_some())
+        {
+            return Err(ShareServiceError::Validation(
+                "max_file_bytes, max_total_bytes and max_files apply to upload-only links"
+                    .to_string(),
+            )
+            .into());
+        }
+
+        // The rules a NEW link here would have to meet also bind a change
+        // to an existing one: without this, "password required" was a rule
+        // one `PUT {"password": ""}` away from not applying.
+        let item_uuid = Uuid::parse_str(share.item_id())
+            .map_err(|_| ShareServiceError::Validation("Invalid item UUID".to_string()))?;
+        let item_type_str: &'static str = match share.item_type() {
+            ShareItemType::File => "file",
+            ShareItemType::Folder => "folder",
+        };
+        let policy = self.link_policy.effective().await?;
+        let (_, rules) = self
+            .link_rules(&policy, share.item_type(), item_uuid)
+            .await?;
+        if rules.require_password && dto.password.as_deref() == Some("") {
+            return Err(Self::refuse_passwordless(
+                requester_id,
+                item_type_str,
+                item_uuid,
+            ));
+        }
+        if dto.expires_at.is_some() {
+            Self::check_expiry_cap(
+                &rules,
+                dto.expires_at,
+                requester_id,
+                item_type_str,
+                item_uuid,
+            )?;
+        }
+
+        // Update password if provided (async, semaphore-bounded). The
+        // unlock cookies already handed out stop working with it: they are
+        // bound to the hash they were issued against.
         if let Some(password) = dto.password {
             let password_hash = if password.is_empty() {
                 None
@@ -581,10 +1033,30 @@ impl ShareUseCase for ShareService {
             share = share.with_max_downloads(limit);
         }
 
-        // Expiry is managed at the grant level; update all grants for this token.
-        // `dto.expires_at` already arrives as `DateTime<Utc>`.
         let new_expires_at = dto.expires_at;
-        if dto.expires_at.is_some() {
+        if is_drop {
+            if dto.max_file_bytes == Some(0)
+                || dto.max_total_bytes == Some(Some(0))
+                || dto.max_files == Some(Some(0))
+            {
+                return Err(ShareServiceError::Validation(
+                    "max_file_bytes, max_total_bytes and max_files must be at least 1".to_string(),
+                )
+                .into());
+            }
+            // A drop has no grant; its expiry is stored with its limits.
+            self.share_repository
+                .update_drop(
+                    share.id(),
+                    new_expires_at,
+                    dto.max_file_bytes,
+                    dto.max_total_bytes,
+                    dto.max_files,
+                )
+                .await?;
+        } else if dto.expires_at.is_some() {
+            // Expiry is managed at the grant level; update all grants for
+            // this token. `dto.expires_at` already arrives as `DateTime<Utc>`.
             self.authorization
                 .set_expiry_for_subject(Subject::Token(share.id()), new_expires_at)
                 .await
@@ -596,6 +1068,12 @@ impl ShareUseCase for ShareService {
             .update_share(&share)
             .await
             .map_err(|e| ShareServiceError::Repository(e.to_string()))?;
+
+        if is_drop {
+            // Re-read: the limits live beside the share row.
+            let fresh = self.fetch_owned_share(id, requester_id).await?;
+            return Ok(ShareDto::from_entity(&fresh, &self.base_url));
+        }
 
         // Use the requested expires_at for the response (subquery in update_share
         // runs before set_expiry_for_subject committed, so entity may lag).
@@ -677,51 +1155,18 @@ impl ShareUseCase for ShareService {
         token: &str,
         password: &str,
     ) -> Result<ShareDto, DomainError> {
-        // Find the shared link by its token
-        let share = self
-            .share_repository
-            .find_share_by_token(token)
+        self.unlock_with_password(token, password)
             .await
-            .map_err(|e| {
-                ShareServiceError::NotFound(format!("Share with token {} not found: {}", token, e))
-            })?;
-
-        // Check if it has expired
-        if share.is_expired() {
-            return Err(ShareServiceError::Expired.into());
-        }
-
-        // Verify the password using the infrastructure port
-        match share.password_hash() {
-            Some(hash) => {
-                let is_valid = self.password_hasher.verify_password(password, hash).await?;
-                if !is_valid {
-                    return Err(DomainError::new(
-                        ErrorKind::AccessDenied,
-                        "Share",
-                        "Invalid share password",
-                    ));
-                }
-            }
-            None => { /* No password required — allow access */ }
-        }
-
-        // Password verified (or not required) — return full share metadata
-        Ok(ShareDto::from_entity(&share, &self.base_url))
+            .map(|(dto, _)| dto)
     }
 
     async fn register_shared_link_access(&self, token: &str) -> Result<(), DomainError> {
         // One atomic UPDATE (see `ShareStoragePort::increment_access_count`).
         // 0 rows = missing or expired — collapsed into NotFound, same
-        // response shape either way (anti-enumeration; the landing handler
-        // discards this result regardless).
+        // response shape either way (anti-enumeration).
         let updated = self.share_repository.increment_access_count(token).await?;
         if updated == 0 {
-            return Err(ShareServiceError::NotFound(format!(
-                "Share with token {} not found or expired",
-                token
-            ))
-            .into());
+            return Err(Self::unknown_token(token));
         }
         Ok(())
     }
@@ -1434,6 +1879,10 @@ mod tests {
             password: Some("secret".to_string()),
             expires_at: None,
             max_downloads: None,
+            permission: None,
+            max_file_bytes: None,
+            max_total_bytes: None,
+            max_files: None,
         };
 
         let result = service.create_shared_link(Uuid::new_v4(), dto).await;

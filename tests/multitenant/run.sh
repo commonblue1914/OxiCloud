@@ -26,7 +26,8 @@ WORK="${OXI_MT_WORK:-/var/tmp/oxi-mt-gate}"
 BIN="$ROOT/target/debug/oxicloud"
 BASE="http://127.0.0.1:$PORT"
 VARS=(--variable "base_url=$BASE" --variable platform_host=platform.test
-      --variable a_host=a.test --variable b_host=b.test --variable q_host=q.test)
+      --variable a_host=a.test --variable b_host=b.test --variable q_host=q.test
+      --variable l_host=l.test)
 
 admin_sql() { psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -qAt "$@"; }
 db_sql() { psql "${ADMIN_URL%/*}/$DB" -v ON_ERROR_STOP=1 -qAt "$@"; }
@@ -195,6 +196,48 @@ grep -q 'tenancy.quota_exceeded' "$WORK/server.log"
 grep -q 'user.handover_rejected' "$WORK/server.log"
 grep -q 'user.files_handed_over' "$WORK/server.log"
 echo "   ok: quota and departure rows are Q's; refusals audited"
+
+echo "── 50 public links and upload-only drops (M2 phase C)"
+hurl --test "${VARS[@]}" 50_links_and_drops.hurl
+TENANT_L=$(db_sql -c "SELECT id FROM auth.tenants WHERE slug = 'tenant-l'")
+DROP_HASH=$(b3sum --no-names "$HERE/fixtures/drop-a.txt")
+# Each tenant's links, limits and policy are rows of that tenant.
+db_sql -c "SELECT count(*) FROM storage.shares WHERE tenant_id = '$TENANT_A'" | grep -qx 3
+db_sql -c "SELECT count(*) FROM storage.shares WHERE tenant_id = '$TENANT_B'" | grep -qx 0
+db_sql -c "SELECT count(*) FROM storage.share_drops d JOIN storage.shares s ON s.id = d.share_id
+            WHERE d.tenant_id <> s.tenant_id" | grep -qx 0
+db_sql -c "SELECT count(*) FROM storage.tenant_link_policies
+            WHERE tenant_id IN ('$TENANT_A', '$TENANT_B', '$TENANT_L')" | grep -qx 3
+# Provenance: the dropped file is recorded against A's drop, in A, and
+# the file row, its recorded link and its blob are all A's.
+db_sql -c "SELECT count(*) FROM storage.share_drop_uploads u
+             JOIN storage.files f ON f.id = u.file_id
+             JOIN storage.shares s ON s.id = u.share_id
+            WHERE u.tenant_id = '$TENANT_A' AND f.tenant_id = '$TENANT_A'
+              AND s.tenant_id = '$TENANT_A' AND s.permission = 'upload_only'
+              AND f.name = 'drop-a.txt' AND u.size_bytes = 30" | grep -qx 1
+db_sql -c "SELECT count(*) FROM storage.share_drop_uploads WHERE tenant_id = '$TENANT_B'" | grep -qx 0
+# The file was written as the link's creator, into the tenant's own
+# blob namespace: the same write path as a member's upload.
+db_sql -c "SELECT count(*) FROM storage.files f JOIN auth.users u ON u.id = f.created_by
+            WHERE f.name = 'drop-a.txt' AND u.username = 'owner'
+              AND u.tenant_id = '$TENANT_A'" | grep -qx 1
+test -f "$WORK/storage/.tenants/$TENANT_A/.blobs/${DROP_HASH:0:2}/$DROP_HASH.blob"
+test ! -e "$WORK/storage/.tenants/$TENANT_B/.blobs/${DROP_HASH:0:2}/$DROP_HASH.blob"
+test ! -e "$WORK/storage/.blobs/${DROP_HASH:0:2}/$DROP_HASH.blob"
+# L's refused upload reserved nothing and stored nothing.
+db_sql -c "SELECT files_received || ':' || bytes_received FROM storage.share_drops
+            WHERE tenant_id = '$TENANT_L'" | grep -qx '1:60'
+db_sql -c "SELECT count(*) FROM storage.share_drop_uploads WHERE tenant_id = '$TENANT_L'" | grep -qx 1
+# Every refusal was audited with its real reason, though the visitor saw
+# the same 404 for all of them.
+for needle in   'share.rejected.*tenant_links_disabled'   'share.access_rejected.*token_of_other_tenant'   'share.access_rejected.*unknown_token'   'share.access_rejected.*tenant_links_disabled'   'tenancy.cross_tenant_rejected.*ring_of_other_tenant'   'share.drop_rejected.*quota_exceeded'   'share.drop_received'   'tenancy.link_policy_set'; do
+  grep -Eq "$needle" "$WORK/server.log" || { echo "missing audit line: $needle"; exit 1; }
+done
+# The token is a capability: the log never carries a whole one.
+A_TOKENS=$(db_sql -c "SELECT token FROM storage.shares WHERE tenant_id = '$TENANT_A'")
+for t in $A_TOKENS; do ! grep -q "$t" "$WORK/server.log"; done
+echo "   ok: links, limits, provenance and blobs are per tenant; refusals audited"
 
 echo "── server log: no panics, no blob access without a tenant"
 ! grep -E "panicked|blob_access_without_tenant" "$WORK/server.log"
