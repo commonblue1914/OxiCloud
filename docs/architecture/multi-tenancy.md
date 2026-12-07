@@ -55,8 +55,9 @@ could not keep tenants apart must not start in a mode that promises it.
   (auth, files, folders, uploads, drives, trash, recent, favorites, grants,
   users, config, status, i18n, plus GET-only group and contact search).
   Everything else answers 404 with audit `tenancy.surface_blocked`.
-  `/api/setup`, `/api/admin/*` (except users and sessions) and
-  `/api/platform/*` are the default tenant's only.
+  `/api/setup`, `/api/admin/*` (except users, sessions and
+  `/api/admin/tenant`) and `/api/platform/*` are the default tenant's
+  only.
 - Features that are not tenant-isolated yet are **forced off** in config
   (`AppConfig::apply_multi_tenant_feature_limits`): search, music, photos,
   places, faces, video thumbnails, external mounts, WebDAV, CalDAV,
@@ -136,14 +137,40 @@ like `storage.files` (RLS `tenant_isolation`, composite FK
 tenant blob namespace as the file it came from. The version endpoints sit
 under `/api/files/*`, which the allowlist already serves.
 
+## Tenant quotas (M2 phase B)
+
+The platform operator can give a tenant a storage quota
+(`PUT /api/platform/tenants/{id}/quota`); it counts the tenant's files
+and versions, refuses writes past it (507, audit
+`tenancy.quota_exceeded`) and prunes the tenant's oldest versions rather
+than refuse a save. The tenant's administrators read it at
+`GET /api/admin/tenant/storage` on their own hostnames. The counters
+(`storage.tenant_usage`) are tenant-scoped with RLS and exist only while
+a quota is set. Details: [Storage Quotas](storage-quotas.md#tenant-quota).
+
+## Owner departure (M2 phase B)
+
+When a tenant admin deactivates or deletes a user, the user's files stay
+in the tenant: deactivation gives a successor custody, delete or
+"transfer now" hands the personal drives over whole (a completely empty
+one is removed at delete instead). The successor must
+be a user of the same tenant — RLS hides every other tenant's users, so
+one from elsewhere is refused as unknown — and the custody records
+(`storage.owner_departure_grants`) are tenant-scoped with composite
+foreign keys to `auth.users (id, tenant_id)`. The same applies in
+single-tenant mode. Details: [Owner Departure](owner-departure.md).
+
 ## Tenant administration
 
 `/api/platform/tenants` (default tenant, Owner role, admin scope):
 list, create (tenant + hostnames + first owner, atomically from the
 caller's view: if owner creation fails the tenant is left suspended and
-the error says so), suspend, activate. The default tenant cannot be
+the error says so), suspend, activate, and the storage quota
+(`/{id}/quota`, `/{id}/storage`). The default tenant cannot be
 suspended. Tenant admins manage their own users and sessions through the
-existing `/api/admin/users` and `/api/admin/sessions`.
+existing `/api/admin/users` and `/api/admin/sessions` (which includes
+naming a successor and `POST /api/admin/users/{id}/handover`), and read
+their storage at `/api/admin/tenant/storage`.
 
 ## Known limits (M1)
 
@@ -162,4 +189,6 @@ existing `/api/admin/users` and `/api/admin/sessions`.
 | Two tenants end to end: upload, list, share, download, cross-tenant refusals, disabled surfaces, cleanup isolation, revocation of each credential type, suspended membership | `tests/multitenant/run.sh` (Hurl + DB/disk checks) |
 | Runtime role + one-connection pool: missing/stale context sees nothing, foreign writes refused, cross-tenant FK rejected; every app table is tenant-scoped or on the platform list; every FK between tenant tables carries `tenant_id` | `tests/multi_tenant_db_isolation.rs` (`--features integration_tests`) |
 | File versions across tenants: every version door 404s across tenants, mixed file/version ids refused, deleting one tenant's version leaves the other's identical bytes | `tests/multitenant/12_versions.hurl` + DB checks in `run.sh` |
+| Tenant quota and owner departure: a fresh tenant's quota refuses a write and prunes history instead of refusing a save, lifting it lifts the refusal, other tenants unaffected, no platform API on a tenant hostname; a successor from another tenant refused, another tenant's admin cannot act on the user, custody records and handed-over drives stay in the tenant, refusals audited | `tests/multitenant/40_tenant_quota_and_departure.hurl` + DB and log checks in `run.sh` |
+| Tenant quota counters: triggers keep them in step, pruning takes the oldest versions and never a file, recompute repairs drift, another tenant's writes leave them alone | `tenant_quota_pg_repository.rs` (`--features integration_tests`) |
 | Context rules, routing, hostname parsing, allowlist | unit tests in `tenant_context.rs`, `tenant_routed_blob_backend.rs`, `tenant_ports.rs`, `middleware/tenant.rs` |

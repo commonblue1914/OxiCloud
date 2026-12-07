@@ -213,6 +213,23 @@ const CALLER_CAN_READ_DRIVE: &str = "EXISTS (\
                ) \
     )";
 
+/// Sort key that puts the caller's home (the root of their default
+/// personal drive) before every other root; ties then go by name. Same
+/// `fo` / `$1` contract as [`CALLER_CAN_READ_DRIVE`].
+///
+/// Without it, `GET /api/folders` was in name order only, and its first
+/// entry was the home only while the caller had one root. Owner departure
+/// hands a departed user's drives to the successor (by default, the
+/// deleting admin) as extra roots named "<user>'s files", which in most
+/// collations sort before "Personal": every client and test that took
+/// `$[0]` as the home started writing into a handed-over drive instead.
+/// Pinned in `tests/api/owner_departure.hurl`. The subquery runs once, on
+/// the unique `idx_drives_default_for_user_unique`; with no default drive
+/// it is NULL and the order is plain name order.
+const HOME_ROOT_FIRST: &str = "fo.drive_id IS DISTINCT FROM (\
+        SELECT d.id FROM storage.drives d WHERE d.default_for_user = $1\
+    )";
+
 /// PostgreSQL-backed folder repository.
 ///
 /// All folder metadata lives in the `storage.folders` table.  The physical
@@ -841,7 +858,7 @@ impl FolderRepository for FolderDbRepository {
               WHERE fo.parent_id IS NULL \
                 AND NOT fo.is_trashed \
                 AND {CALLER_CAN_READ_DRIVE} \
-              ORDER BY fo.name"
+              ORDER BY {HOME_ROOT_FIRST}, fo.name"
         );
         let rows: Vec<FolderRow> = sqlx::query_as(&sql)
             .bind(caller_id)
@@ -1005,7 +1022,7 @@ impl FolderRepository for FolderDbRepository {
               WHERE fo.parent_id IS NULL \
                 AND NOT fo.is_trashed \
                 AND {CALLER_CAN_READ_DRIVE} \
-              ORDER BY fo.name \
+              ORDER BY {HOME_ROOT_FIRST}, fo.name \
               LIMIT $2 OFFSET $3"
         );
         let rows: Vec<FolderRowPaginated> = sqlx::query_as(&sql)
@@ -2442,7 +2459,7 @@ impl FolderDbRepository {
 mod tree_etag_immediate_bump_tests {
     use super::FolderDbRepository;
     use crate::domain::repositories::folder_repository::FolderRepository;
-    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use crate::integration_test_support::{ensure_clean_test_db, seeded_drive, test_db_url};
     use chrono::{DateTime, Utc};
     use sqlx::PgPool;
     use sqlx::postgres::PgPoolOptions;
@@ -2460,15 +2477,7 @@ mod tree_etag_immediate_bump_tests {
 
     /// `(user_id, drive_id, drive_root_folder_id)` of a seeded user.
     async fn seed_user(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
-        sqlx::query_as(
-            "SELECT u.id, d.id, d.root_folder_id
-               FROM auth.users u
-               JOIN storage.drives d ON d.default_for_user = u.id
-              LIMIT 1",
-        )
-        .fetch_one(pool)
-        .await
-        .expect("auth.users + storage.drives must be seeded (init-test-schema.sh)")
+        seeded_drive(pool).await
     }
 
     async fn create(pool: &PgPool, name: &str, parent: Uuid, drive: Uuid, user: Uuid) -> Uuid {

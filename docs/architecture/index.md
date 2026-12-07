@@ -75,7 +75,8 @@ src/
 - [Where Authentication State Lives →](/architecture/auth-state-storage) — in-process handshakes vs persisted credentials; why multi-instance needs sticky sessions
 - [Caching Architecture →](/architecture/caching)
 - [Resource Listing API →](/architecture/resource-listing)
-- [Storage Quotas →](/architecture/storage-quotas)
+- [Storage Quotas →](/architecture/storage-quotas) — user, drive and tenant quotas; what each counts, and why history never blocks a write
+- [Owner Departure →](/architecture/owner-departure) — what happens to a user's files when an admin deactivates or deletes them: custody, whole-drive handover to a successor, and the quota rule that refuses rather than loses
 - [File Versions →](/architecture/file-versions) — every content change keeps the replaced bytes as an immutable, tenant-scoped version; restore, retention, and why history counts against quota but never blocks a save
 - [Backend Storage →](/architecture/backend-storage)
 - [Multi-Tenancy →](/architecture/multi-tenancy) — hostname-bound tenants on one server: task-scoped tenant context, row-level security with a non-owner runtime role, per-tenant blob namespaces and job runs; what is switched off in this mode

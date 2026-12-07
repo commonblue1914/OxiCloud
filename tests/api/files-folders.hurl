@@ -28,9 +28,25 @@ jsonpath "$.user.full.user.id" isString
 
 # ─────────────────────────────────────────────────────────────
 # Step 2 – List root folders
-#           A fresh admin account has exactly one root folder
-#           (the home folder created at setup time).
+#           The first root is the admin's home: the root of their
+#           default personal drive (`default_for_user` set, listed
+#           first by `GET /api/drives`).
+#           Was `count == 1` ("a fresh admin has exactly one root").
+#           Since owner departure, deleting a user hands their drive to
+#           the deleting admin, so this suite's admin holds one extra
+#           root per user an earlier file deleted. What every later
+#           step relies on is that `$[0]` is the home, so that is pinned
+#           instead (and in owner_departure.hurl for a successor).
 # ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/drives
+Authorization: Bearer {{token}}
+
+HTTP 200
+[Captures]
+home_drive_id: jsonpath "$[0].id"
+[Asserts]
+jsonpath "$[0].default_for_user" == "{{admin_user_id}}"
+
 GET {{base_url}}/api/folders
 Authorization: Bearer {{token}}
 
@@ -40,10 +56,11 @@ home_folder_id:   jsonpath "$[0].id"
 home_folder_name: jsonpath "$[0].name"
 [Asserts]
 jsonpath "$" isCollection
-jsonpath "$" count == 1
+jsonpath "$" count >= 1
 jsonpath "$[0].id" isString
 jsonpath "$[0].name" isString
 jsonpath "$[0].parent_id" == null
+jsonpath "$[0].drive_id" == "{{home_drive_id}}"
 
 
 # ─────────────────────────────────────────────────────────────

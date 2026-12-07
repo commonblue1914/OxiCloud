@@ -693,7 +693,13 @@ mod integration_tests {
         let user_id = Uuid::new_v4();
         seed_user(&repo, user_id).await;
 
-        let quiet = seed_credential(&repo, user_id, 400, Some(200), false).await;
+        // 190 days quiet: past the 180-day idle window, so authentication
+        // already refuses it, but inside the 15-day grace. Not 200: the
+        // sibling tests' `delete_dead(POLICY, 15)` sweeps EVERY row and
+        // runs concurrently, so a 200-day row of this test could be
+        // collected between the seed and the lookup — a race, not a bug
+        // in the lookup.
+        let quiet = seed_credential(&repo, user_id, 400, Some(190), false).await;
         let prefix =
             sqlx::query_scalar::<_, String>("SELECT prefix FROM auth.app_passwords WHERE id = $1")
                 .bind(quiet)

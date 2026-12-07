@@ -26,7 +26,7 @@ WORK="${OXI_MT_WORK:-/var/tmp/oxi-mt-gate}"
 BIN="$ROOT/target/debug/oxicloud"
 BASE="http://127.0.0.1:$PORT"
 VARS=(--variable "base_url=$BASE" --variable platform_host=platform.test
-      --variable a_host=a.test --variable b_host=b.test)
+      --variable a_host=a.test --variable b_host=b.test --variable q_host=q.test)
 
 admin_sql() { psql "$ADMIN_URL" -v ON_ERROR_STOP=1 -qAt "$@"; }
 db_sql() { psql "${ADMIN_URL%/*}/$DB" -v ON_ERROR_STOP=1 -qAt "$@"; }
@@ -170,6 +170,31 @@ db_sql -c "UPDATE auth.tenant_memberships SET state = 'suspended'
            WHERE tenant_id = '$TENANT_A'
              AND user_id = (SELECT id FROM auth.users WHERE username = 'alice' AND tenant_id = '$TENANT_A')"
 hurl --test "${VARS[@]}" --variable "alice_access=$ALICE_ACCESS" 30_membership.hurl
+
+echo "── 40 tenant quota and owner departure (M2 phase B)"
+hurl --test "${VARS[@]}" 40_tenant_quota_and_departure.hurl
+TENANT_Q=$(db_sql -c "SELECT id FROM auth.tenants WHERE slug = 'tenant-q'")
+# qb was left deactivated with qs as custodian: one custody record (qb's
+# personal root), in Q, and none anywhere else.
+db_sql -c "SELECT count(*) FROM storage.owner_departure_grants WHERE tenant_id = '$TENANT_Q'" | grep -qx 1
+db_sql -c "SELECT count(*) FROM storage.owner_departure_grants WHERE tenant_id <> '$TENANT_Q'" | grep -qx 0
+# The custody grant itself is a row of Q's, on a folder of Q's.
+db_sql -c "SELECT count(*) FROM storage.owner_departure_grants o
+             JOIN storage.role_grants g ON g.id = o.grant_id
+             JOIN storage.folders f ON f.id = o.resource_id
+            WHERE o.tenant_id = '$TENANT_Q' AND g.tenant_id = '$TENANT_Q'
+              AND f.tenant_id = '$TENANT_Q'" | grep -qx 1
+# qa's drive survived qa's delete as an extra drive of qs, in Q.
+db_sql -c "SELECT count(*) FROM storage.drives d JOIN storage.folders f ON f.id = d.root_folder_id
+            WHERE f.name = 'qa''s files' AND d.default_for_user IS NULL
+              AND d.tenant_id = '$TENANT_Q'" | grep -qx 1
+# The quota was lifted: no tenant keeps quota counters.
+db_sql -c "SELECT count(*) FROM storage.tenant_usage" | grep -qx 0
+# Refusals are audited.
+grep -q 'tenancy.quota_exceeded' "$WORK/server.log"
+grep -q 'user.handover_rejected' "$WORK/server.log"
+grep -q 'user.files_handed_over' "$WORK/server.log"
+echo "   ok: quota and departure rows are Q's; refusals audited"
 
 echo "── server log: no panics, no blob access without a tenant"
 ! grep -E "panicked|blob_access_without_tenant" "$WORK/server.log"

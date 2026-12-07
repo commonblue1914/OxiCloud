@@ -301,7 +301,16 @@ trap cleanup EXIT
 # the server's cache-fill on first WOPI request finds it. The mock
 # is stdlib-only Python (no deps) — see the file header for what it
 # returns and why it's cheap.
-log "Starting WOPI mock discovery on port 9100..."
+#
+# 9100 is also Prometheus node_exporter's default port, so on a machine
+# that runs one the mock cannot bind and the server's discovery fetch
+# reaches node_exporter instead (404 → the WOPI tests fail for reasons
+# that have nothing to do with WOPI). `WOPI_MOCK_PORT` moves both ends:
+# the mock reads it, and the discovery URL is re-pointed after
+# server.env is sourced below.
+WOPI_MOCK_PORT="${WOPI_MOCK_PORT:-9100}"
+export WOPI_MOCK_PORT
+log "Starting WOPI mock discovery on port $WOPI_MOCK_PORT..."
 node "$COMMON/wopi_mock_discovery.js" > /tmp/wopi-mock-discovery.log 2>&1 &
 WOPI_MOCK_PID=$!
 
@@ -314,6 +323,7 @@ bash "$COMMON/spawn-db.sh"
 set -a
 # shellcheck source=../common/server.env
 source "$COMMON/server.env"
+OXICLOUD_WOPI_DISCOVERY_URL="http://127.0.0.1:${WOPI_MOCK_PORT}/discovery.xml"
 OXICLOUD_SERVER_PORT=$SERVER_PORT
 OXICLOUD_STORAGE_PATH="$REPO_ROOT/tests/api/storage"
 set +a
@@ -574,6 +584,12 @@ HURL_FILES=( \
   # Self-contained (own users, removed at the end). Multi-tenant fork M2.
   "$API_DIR/file_versions.hurl" \
   "$API_DIR/file_versions_quota.hurl" \
+  # Self-contained (own user and shared drive; the user is deleted at
+  # the end, which hands both to the admin).
+  "$API_DIR/file_versions_quota_gates.hurl" \
+  # M2 phase B. Sets a quota on the default tenant and lifts it again;
+  # 1 PiB, so nothing is pruned or refused meanwhile.
+  "$API_DIR/tenant_quota.hurl" \
   "$API_DIR/batch_folder_copy.hurl" \
   # derived_blob_copy and dedup_blob_cleanup share the dedup-test.jpg
   # fixture, whose hash governs their absolute `ref_count` assertions.
@@ -659,6 +675,10 @@ HURL_FILES=( \
   "$API_DIR/nc_second_user_setup.hurl" \
   "$API_DIR/nc_admin_views_other_user.hurl" \
   "$API_DIR/admin_user_ops.hurl" \
+  # M2 phase B. Own users, deleted at the end. Every delete hands the
+  # departed user's drives to a successor (the admin by default), so the
+  # fixtures' files end up in the admin's drive list, not deleted.
+  "$API_DIR/owner_departure.hurl" \
   "$API_DIR/admin_role_hierarchy.hurl" \
   "$API_DIR/gate_matrix.hurl" \
   "$API_DIR/dto_shape_regression_guards.hurl" \

@@ -7,6 +7,9 @@
 //! module-A's in-flight rows.
 
 use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::domain::entities::tenant::DEFAULT_TENANT_ID;
 
 /// Substring the DATABASE_URL must contain for integration tests to
 /// run. Both the local docker-compose-test database (`oxicloud_test`
@@ -64,4 +67,32 @@ pub async fn ensure_clean_test_db(pool: &PgPool) {
                 .await;
         })
         .await;
+}
+
+/// The drive `tests/common/init-test-schema.sh` seeds for `ci-admin`, as
+/// `(user_id, drive_id, root_folder_id)`.
+///
+/// Fixtures that hang rows off "a seeded drive" must borrow this one, by
+/// name. `SELECT … FROM storage.drives LIMIT 1` returns whichever row the
+/// scan meets first, and the seeded row moves in the heap every time its
+/// usage counter is updated, so the scan can meet a drive another test
+/// created and is about to delete. Regression: once the owner-departure
+/// tests created and deleted personal drives alongside them, the
+/// recent-changes tests borrowed such a drive and failed with a
+/// `files_drive_id_fkey` violation, or with an empty feed when the
+/// drive's delete cascaded to the files they had seeded.
+pub async fn seeded_drive(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    sqlx::query_as(
+        "SELECT u.id, d.id, d.root_folder_id
+           FROM auth.users u
+           JOIN storage.drives d
+             ON d.default_for_user = u.id AND d.tenant_id = u.tenant_id
+          WHERE u.username = 'ci-admin'
+            AND u.tenant_id = $1
+            AND d.root_folder_id IS NOT NULL",
+    )
+    .bind(DEFAULT_TENANT_ID.as_uuid())
+    .fetch_one(pool)
+    .await
+    .expect("ci-admin's drive must be seeded (tests/common/init-test-schema.sh)")
 }

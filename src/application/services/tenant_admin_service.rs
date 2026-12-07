@@ -42,7 +42,10 @@ impl TenantAdminService {
         Self { directory, auth }
     }
 
-    fn require_platform_context(caller_id: Uuid, action: &'static str) -> Result<(), DomainError> {
+    pub(crate) fn require_platform_context(
+        caller_id: Uuid,
+        action: &'static str,
+    ) -> Result<(), DomainError> {
         match tenant_context::current() {
             Some(t) if t.is_default() => Ok(()),
             other => {

@@ -912,6 +912,14 @@ pub struct AuthApplicationService {
     login_coaching_dispatcher: OnceLock<
         Arc<crate::application::services::magic_link_invite_service::MagicLinkInviteService>,
     >,
+    /// What happens to a user's files when an admin deactivates or
+    /// deletes them (M2 phase B, `docs/architecture/owner-departure.md`).
+    /// Wired post-construction from `common/di.rs` (it needs the ACL
+    /// engine and the drive repository, built elsewhere). Left unset —
+    /// unit-test builds only — deletion and deactivation keep their
+    /// pre-phase-B behaviour.
+    owner_departure:
+        OnceLock<Arc<crate::application::services::owner_departure_service::OwnerDepartureService>>,
     /// Shared per-email + per-IP magic-link send limiters, consulted
     /// before `send_unbound_login_link` mints on the login-recovery
     /// path so an attacker can't use `POST /api/auth/login` as an
@@ -1114,6 +1122,7 @@ impl AuthApplicationService {
             registration_enabled: None,
             opaque_repo: None,
             login_coaching_dispatcher: OnceLock::new(),
+            owner_departure: OnceLock::new(),
             login_recovery_per_email_rate_limiter: OnceLock::new(),
             login_recovery_per_ip_rate_limiter: OnceLock::new(),
         }
@@ -1133,6 +1142,16 @@ impl AuthApplicationService {
         >,
     ) {
         let _ = self.login_coaching_dispatcher.set(dispatcher);
+    }
+
+    /// Attach owner departure (successor custody and handover). Wired
+    /// from `common/di.rs`, same one-shot pattern as
+    /// `set_login_coaching_dispatcher`.
+    pub fn set_owner_departure(
+        &self,
+        service: Arc<crate::application::services::owner_departure_service::OwnerDepartureService>,
+    ) {
+        let _ = self.owner_departure.set(service);
     }
 
     /// Share the magic-link-send per-email + per-IP limiters so the
@@ -5394,6 +5413,22 @@ impl AuthApplicationService {
         caller_id: Uuid,
         user_id: Uuid,
     ) -> Result<(), DomainError> {
+        self.delete_user_admin_with_successor(caller_id, user_id, None)
+            .await
+    }
+
+    /// [`Self::delete_user_admin`], naming who takes over the user's
+    /// files (default: the caller). Deleting a user deletes no files: the
+    /// personal drive becomes an extra drive of the successor, inside the
+    /// same transaction as the delete, and a successor whose quota cannot
+    /// hold it refuses the whole delete. See
+    /// `docs/architecture/owner-departure.md`.
+    pub async fn delete_user_admin_with_successor(
+        &self,
+        caller_id: Uuid,
+        user_id: Uuid,
+        successor_id: Option<Uuid>,
+    ) -> Result<(), DomainError> {
         // Irreversible and self-inflicted: refuse regardless of rank.
         if caller_id == user_id {
             tracing::info!(
@@ -5425,6 +5460,24 @@ impl AuthApplicationService {
             .await
             .map_err(|e| DomainError::internal_error("Auth", format!("begin tx: {}", e)))?;
 
+        // The files go to the successor first, so the personal drive is
+        // no longer the user's default drive when the user row's
+        // `default_for_user` cascade runs. A refusal (bad successor, full
+        // quota) returns here and the transaction rolls back untouched.
+        let handover = match self.owner_departure.get() {
+            Some(departure) => Some(
+                departure
+                    .hand_over_on_delete(
+                        &mut tx,
+                        &user,
+                        successor_id.unwrap_or(caller_id),
+                        caller_id,
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+
         // Hooks run inside the tx, BEFORE the user DELETE. They see the
         // row still present and can write cleanup queries against the
         // same tx (e.g. session revocation with per-session audit).
@@ -5446,7 +5499,43 @@ impl AuthApplicationService {
             .await
             .map_err(|e| DomainError::internal_error("Auth", format!("commit: {}", e)))?;
 
+        if let (Some(departure), Some(handover)) = (self.owner_departure.get(), &handover) {
+            departure.finish(handover).await;
+        }
+
         Ok(())
+    }
+
+    /// "Transfer now": hand a deactivated user's personal drive to a
+    /// successor (default: the caller) without deleting the account.
+    /// Same gates as deleting them.
+    pub async fn hand_over_user_files_admin(
+        &self,
+        caller_id: Uuid,
+        user_id: Uuid,
+        successor_id: Option<Uuid>,
+    ) -> Result<crate::application::services::owner_departure_service::Handover, DomainError> {
+        if caller_id == user_id {
+            tracing::info!(
+                target: "audit",
+                event = "user.handover_rejected",
+                reason = "self_target",
+                action = "transfer",
+                caller_id = %caller_id,
+                "👮🏻‍♂️ handover refused: callers cannot hand over their own files",
+            );
+            return Err(DomainError::new(
+                ErrorKind::InvalidInput,
+                "User",
+                "You cannot hand over your own files.",
+            ));
+        }
+        self.require_can_modify(caller_id, user_id).await?;
+        let departure = self.owner_departure.get().ok_or_else(|| {
+            DomainError::not_implemented("User", "Owner departure is not configured")
+        })?;
+        let user = self.user_storage.get_user_by_id(user_id).await?;
+        departure.transfer_now(caller_id, &user, successor_id).await
     }
 
     /// Activate or deactivate a user (admin only).
@@ -5476,6 +5565,21 @@ impl AuthApplicationService {
         user_id: Uuid,
         active: bool,
     ) -> Result<(), DomainError> {
+        self.set_user_active_with_successor(caller_id, user_id, active, None)
+            .await
+    }
+
+    /// [`Self::set_user_active`], naming who gets custody of a
+    /// deactivated user's files (default: the caller). Deactivation moves
+    /// nothing; reactivation takes the custody back. See
+    /// `docs/architecture/owner-departure.md`.
+    pub async fn set_user_active_with_successor(
+        &self,
+        caller_id: Uuid,
+        user_id: Uuid,
+        active: bool,
+        successor_id: Option<Uuid>,
+    ) -> Result<(), DomainError> {
         // Asymmetric on purpose, preserving the guard this replaced:
         // deactivating yourself locks you out, while activating an
         // account you are already authenticated on is a no-op worth
@@ -5501,9 +5605,20 @@ impl AuthApplicationService {
         if active {
             self.resolve_reactivation_collision(user_id).await?;
         }
-        self.user_storage
-            .set_user_active_status(user_id, active)
-            .await?;
+        match self.owner_departure.get() {
+            // Custody and the flag change commit together.
+            Some(departure) => {
+                let user = self.user_storage.get_user_by_id(user_id).await?;
+                departure
+                    .set_active(caller_id, &user, active, successor_id)
+                    .await?;
+            }
+            None => {
+                self.user_storage
+                    .set_user_active_status(user_id, active)
+                    .await?;
+            }
+        }
         self.user_flags_cache.invalidate(&user_id).await;
         Ok(())
     }

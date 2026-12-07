@@ -65,7 +65,10 @@ struct AdminUsersPageResponse {
 /// CRUD would let admins configure mounts that silently don't work).
 pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
     use super::admin_external_mounts as ext_mounts;
-    let mut router = GatedRouter::new().merge(super::admin_appearance_handler::routes());
+    let mut router = GatedRouter::new()
+        .merge(super::admin_appearance_handler::routes())
+        .merge(super::tenant_quota_handler::admin_routes())
+        .merge(super::owner_departure_handler::admin_routes());
 
     // External file mounts — CRUD registered only when the feature
     // is enabled server-side. Matches the pattern used for the
@@ -1830,13 +1833,17 @@ pub async fn get_user(
 #[utoipa::path(
     delete,
     path = "/api/admin/users/{id}",
-    params(("id" = String, Path, description = "User UUID")),
+    params(
+        ("id" = String, Path, description = "User UUID"),
+        crate::application::dtos::owner_departure_dto::DeleteUserQuery,
+    ),
     responses(
-        (status = 200, body = Object, description = "User deleted"),
-        (status = 400, description = "Cannot delete own account", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 200, body = Object, description = "User deleted; their personal drives are now extra drives of the successor"),
+        (status = 400, description = "Cannot delete own account, or not a valid successor", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Caller does not outrank the target", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
-        (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody)
+        (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 507, description = "The successor's quota cannot hold the user's files; nothing changed", body = crate::interfaces::errors::ApiErrorBody)
     ),
     tag = "admin"
 )]
@@ -1844,6 +1851,7 @@ pub async fn delete_user(
     State(state): State<Arc<AppState>>,
     auth_user: AuthUser,
     Path(id): Path<String>,
+    Query(departure): Query<crate::application::dtos::owner_departure_dto::DeleteUserQuery>,
 ) -> Result<impl IntoResponse, AppError> {
     let admin_id = auth_user.id;
 
@@ -1859,7 +1867,7 @@ pub async fn delete_user(
     // keeps authorization out of handlers. `map_err` preserves the
     // service's status instead of flattening every refusal to a 500.
     auth.auth_application_service
-        .delete_user_admin(admin_id, id)
+        .delete_user_admin_with_successor(admin_id, id, departure.successor_id)
         .await
         .map_err(AppError::from)?;
 
@@ -2054,7 +2062,7 @@ pub async fn update_user_role(
     params(("id" = String, Path, description = "User UUID")),
     responses(
         (status = 200, body = Object, description = "User active status updated"),
-        (status = 400, description = "Cannot deactivate own account", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 400, description = "Cannot deactivate own account, or not a valid successor", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Caller does not outrank the target", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody)
@@ -2081,7 +2089,7 @@ pub async fn update_user_active(
     // permitted, as before — it is a no-op on the account you are already
     // authenticated on.
     auth.auth_application_service
-        .set_user_active(admin_id, id, dto.active)
+        .set_user_active_with_successor(admin_id, id, dto.active, dto.successor_id)
         .await
         .map_err(AppError::from)?;
 

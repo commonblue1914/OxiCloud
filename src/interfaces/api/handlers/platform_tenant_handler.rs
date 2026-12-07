@@ -29,6 +29,7 @@ pub fn platform_tenant_routes() -> GatedRouter<Arc<AppState>> {
         .route("/tenants", post(create_tenant))
         .route("/tenants/{id}/suspend", post(suspend_tenant))
         .route("/tenants/{id}/activate", post(activate_tenant))
+        .merge(super::tenant_quota_handler::platform_routes())
 }
 
 fn service(state: &AppState) -> Result<TenantAdminService, AppError> {

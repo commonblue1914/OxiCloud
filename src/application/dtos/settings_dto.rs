@@ -158,6 +158,11 @@ pub struct TransferOwnershipDto {
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct UpdateUserActiveDto {
     pub active: bool,
+    /// On deactivation only: who gets custody of the user's files
+    /// (default: the admin calling). See
+    /// `docs/architecture/owner-departure.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub successor_id: Option<uuid::Uuid>,
 }
 
 /// Request body for updating a user's storage quota
