@@ -49,14 +49,21 @@ be able to hold the worst case (cap × concurrent sessions).
 
 | Variable | Default | What it caps | When it fires |
 |---|---|---|---|
-| `OXICLOUD_MAX_UPLOAD_SIZE` | 10 GB | **Whole-file ceiling.** Applies to both direct PUT (per-body) and chunked uploads (declared `total_size`). The absolute upper bound on any single file in OxiCloud. | Chunked: at `POST /api/uploads` against the JSON-declared `total_size`, before any chunk is uploaded. Direct PUT: indirectly via `OXICLOUD_DIRECT_PUT_MAX_BYTES`, which is expected to be ≤ `OXICLOUD_MAX_UPLOAD_SIZE`. |
-| `OXICLOUD_DIRECT_PUT_MAX_BYTES` | 1 GiB | **Non-chunked PUT body.** Per-request cap for `PUT /webdav/...` and `PUT /remote.php/dav/files/.../...`. Set below `OXICLOUD_MAX_UPLOAD_SIZE` so larger files are pushed onto the chunked protocol — which is resumable on failure. | During body streaming, as a per-frame accumulator. Excess → 413 with a "use chunked upload" hint. |
+| `OXICLOUD_MAX_UPLOAD_SIZE` | 10 GB | **Whole-file ceiling of the REST chunked door** (declared `total_size`) and of the delta upload. Resumable (tus) uploads and WebDAV PUTs are not bound by it. | At `POST /api/uploads` against the JSON-declared `total_size`, before any chunk is uploaded. |
+| `OXICLOUD_DIRECT_PUT_MAX_BYTES` | no cap (`0`) | **Non-chunked PUT body.** Per-request cap for `PUT /webdav/...` and `PUT /remote.php/dav/files/.../...`. `0` (the default since 2026-12-07, matching OpenCloud) lets a single PUT be as large as the quota allows; the body is streamed to disk, never held in memory. Set a value to push larger files onto a chunked protocol — which is resumable on failure. | During body streaming, as a per-frame accumulator. Excess → 413 with a "use chunked upload" hint. |
 | `OXICLOUD_CHUNK_MAX_BYTES` | 100 MB | **Per-chunk body** in a chunked-upload session (`PATCH /api/uploads/{id}` or `PUT /remote.php/dav/uploads/.../chunk`). Independent of the whole-file cap — a 5 GB file in 100 MB chunks is 50 PATCHes each bounded by this. | During chunk-body streaming. Excess → 413. |
 
 ### Recommendation: prefer chunked uploads for large files
 
-The defaults (`OXICLOUD_DIRECT_PUT_MAX_BYTES` = 1 GiB, well below
-`OXICLOUD_MAX_UPLOAD_SIZE` = 10 GB) are deliberately asymmetric.
+> **Changed 2026-12-07.** `OXICLOUD_DIRECT_PUT_MAX_BYTES` now defaults to
+> no cap, so that a large file is not refused on the WebDAV doors (as in
+> OpenCloud). The reasoning below still holds for an operator who wants
+> the old behaviour: set `OXICLOUD_DIRECT_PUT_MAX_BYTES=1073741824`. For
+> large files the resumable door (`/api/uploads/tus`) is the one to
+> use: see [Large files and video](../architecture/resumable-uploads.md#large-files-and-video).
+
+The former defaults (`OXICLOUD_DIRECT_PUT_MAX_BYTES` = 1 GiB, well below
+`OXICLOUD_MAX_UPLOAD_SIZE` = 10 GB) were deliberately asymmetric.
 Files between those two caps can only succeed via the chunked
 protocol. The reason is **resilience**: a direct PUT at 95 % of 5 GB
 that drops loses everything (the partially ingested chunks are

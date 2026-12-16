@@ -147,6 +147,14 @@ mp3-duration = "0.1"
 kamadak-exif = "0.6.1"
 md-5 = "0.11.0"
 sha2 = "0.11.0"
+# tus checksum extension: the protocol makes SHA-1 the one algorithm every
+# server must accept (transport integrity only, never a security claim).
+# Already in the lockfile through sqlx; MIT OR Apache-2.0.
+sha1 = "0.11.0"
+# Adler-32 for the tus checksum extension: the checksum OpenCloud clients
+# send by default. Already in the lockfile through flate2 (miniz_oxide);
+# 0BSD OR MIT OR Apache-2.0.
+adler2 = "2.0.1"
 # Constant-time equality primitives for security-sensitive comparisons.
 # Direct dep is free: `subtle` is already pulled in transitively via
 # sqlx-postgres → sha2 → digest, so this doesn't add a compile unit or

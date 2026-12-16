@@ -4616,6 +4616,7 @@ name = "oxicloud"
 version = "0.0.0"
 dependencies = [
  "accept-language",
+ "adler2",
  "aes-gcm",
  "arc-swap",
  "argon2",
@@ -4685,6 +4686,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha1 0.11.0",
  "sha2 0.11.0",
  "smol_str",
  "socket2",

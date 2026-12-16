@@ -632,6 +632,10 @@ impl FolderRepository for FolderDbRepository {
     ) -> Result<Folder, DomainError> {
         match on_conflict {
             ConflictPolicy::Fail => self.create_folder(name, parent_id, caller_id).await,
+            // A folder has no content to take a new version of.
+            ConflictPolicy::Replace => Err(DomainError::validation_error(
+                "on_conflict=replace is only valid for files",
+            )),
             ConflictPolicy::Rename => {
                 let name = normalize_storage_name_owned(name);
                 let Some(ref pid) = parent_id else {

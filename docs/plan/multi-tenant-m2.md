@@ -1,7 +1,8 @@
 # Multi-tenant fork — M2 plan and results (file platform)
 
-Status: phases A and B merged (fork `main` a89f4c0). Phase C on branch
-`claude/project-thread-dg1wv6`, awaiting review. Phases D–E not started.
+Status: phases A, B and C merged (fork `main` 29f39c35). Phase D built on
+branch `claude/project-thread-dg1wv6` (working tree, uncommitted),
+awaiting review. Phase E not started.
 Inputs: [`multi-tenant-m1-results.md`](multi-tenant-m1-results.md),
 [`../architecture/multi-tenancy.md`](../architecture/multi-tenancy.md).
 
@@ -171,6 +172,266 @@ setting. **Confirmed by Coleman 2026-12-06** as one package.
   so the tenant policy and drop creation are API only for now.
 
 Detail: [`../architecture/public-links-and-drops.md`](../architecture/public-links-and-drops.md).
+
+### Phase D decisions
+
+Each of these changes what an operator, a tenant or a client gets. Where
+the brief left a choice open, the safest default was taken and there is
+one setting. **Amended on 2026-12-07 by Coleman's decision to match
+OpenCloud: see the amendment after the table of defaults.**
+
+- **tus 1.0.0, on its own endpoint (`/api/uploads/tus`).** Extensions:
+  creation, creation-with-upload, expiration, termination, checksum. The
+  existing chunked protocol (`/api/uploads`) and Nextcloud chunking are
+  untouched. Rejected: extending the chunked protocol (no standard
+  client speaks it, and a cut-off chunk is lost whole); the IETF
+  "Resumable Uploads for HTTP" draft (still a draft, few clients);
+  serving tus on the existing `/api/uploads/{id}` paths (two protocols
+  on one URL, told apart by a header).
+- **State in PostgreSQL, bytes as local scratch files.** One row per
+  upload in a tenant-scoped table; the offset moves only by a
+  conditional `UPDATE`, after the part was fsynced. Rejected: state in
+  memory or in sidecar files (lost on restart, outside row-level
+  security, no atomic claim); parts as objects in the blob backend
+  (a different multipart API per backend, and unfinished bytes are
+  scratch by the repository's own storage rule).
+- **Only the creator, in the creating tenant; no exception for
+  administrators.** Everyone else gets the 404 of an unknown id on every
+  verb, and the audit log gets the real reason (`not_creator`,
+  `upload_of_other_tenant`, `unknown_upload`). Rejected: letting anyone
+  with write access to the target continue an upload (an upload URL
+  would become a shared capability, and the completing request's
+  permissions would not be the creator's).
+- **Permission and quota are checked at creation and again at
+  completion.** A refused completion (409, 412, 507, 404) keeps the
+  bytes; the client retries with an empty `PATCH`. Rejected: checking
+  only at creation (a revoked grant or a filled quota would be ignored
+  for up to 24 h); discarding the bytes on refusal (a multi-gigabyte
+  re-upload to answer a rename question).
+- **Unfinished uploads are bounded by what they DECLARE, per user and
+  per tenant.** 20 GiB and 100 GiB by default
+  (`OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_USER`, `..._PER_TENANT`); a new
+  upload over a budget is 507. Rejected: counting bytes received (many
+  parallel creations each see room, then all fill up); counting
+  unfinished bytes against the storage quota (a stalled upload would
+  eat a user's quota and prune their versions for bytes that are not a
+  file).
+- **Expiry is 24 h after the last received byte**
+  (`OXICLOUD_TUS_UPLOAD_TTL_SECS`), enforced by the row at once (410)
+  and cleaned up by a job that pauses at a cursor with the reason
+  `partial_bytes_unlink_failed` when bytes cannot be removed. Rejected:
+  a fixed lifetime from creation (a slow, large, healthy upload would
+  expire mid-flight).
+- **Conflict defaults are the strict ones, and no existing door changes
+  its default.** A taken name is 409 (`on_conflict=fail`); `rename` and
+  `replace` are per-request options. `replace` is new on every create
+  door and needs `Update` on the file it lands on. A changed file is
+  412; `on_stale=conflicted_copy` is the per-request option and stores
+  `<name> (conflicted copy <date> <user>).<ext>` beside it. Rejected:
+  conflicted copies by default (clients that expect 412, such as
+  Nextcloud's, make their own conflict files and would get two);
+  merging; letting `Create` on the folder be enough for `replace` (a
+  contributor could overwrite files they may not edit).
+- **The tus door checks the name twice:** at creation (so a client hears
+  "taken" before sending the bytes) and at completion (where the rule is
+  applied, since the name can be taken meanwhile).
+- **One upload becomes at most one file.** Completion holds a claim in
+  the row, runs detached from the request, renews and re-checks the
+  claim right before the write, and a retaken completion adopts the file
+  a dead one left. Rejected: completing inside the request (a client
+  hang-up strands the claim); a lock in memory (not shared between
+  instances, gone on restart).
+- **Checksums: sha1, sha256, md5, blake3; a mismatch is 460 and the
+  body is discarded.** The stored file is re-hashed on write regardless.
+- **Not offered:** `concatenation`, `creation-defer-length`; tus for
+  drops and share-link visitors; tus into an external mount (400).
+- **No new web UI.** The browser keeps the chunked uploader.
+
+Detail: [`../architecture/resumable-uploads.md`](../architecture/resumable-uploads.md).
+
+Defaults as decided by Coleman on 2026-12-07 (the first table of this
+phase, before that decision, had: 24 h after the last byte, 10 GB,
+20 GiB, 100 GiB, refuse on a taken name):
+
+| Choice | Default | How to change |
+|---|---|---|
+| Lifetime of an unfinished upload | 24 h from its creation | `OXICLOUD_TUS_UPLOAD_TTL_SECS` |
+| Largest resumable upload | no cap; quotas decide | `OXICLOUD_TUS_MAX_UPLOAD_SIZE` |
+| Unfinished uploads per user (declared bytes) | no cap | `OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_USER` |
+| Unfinished uploads per tenant (declared bytes) | no cap | `OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_TENANT` |
+| tus: name already taken | new version of that file (`replace`) | per upload: `on_conflict` = `rename` or `fail` |
+| tus: file changed since the client's base | refuse (412) | per upload: `on_stale` = `conflicted_copy` |
+| REST and WebDAV doors | every default as before | per request: `on_conflict=replace`, `on_stale=conflicted_copy` / `X-OxiCloud-On-Stale` |
+| WebDAV single PUT size | no cap (was 1 GiB) | `OXICLOUD_DIRECT_PUT_MAX_BYTES` |
+| Who may continue an upload | its creator only | not configurable |
+| Who may list and remove unfinished uploads | the creator; the tenant's administrators | not configurable |
+| Expired uploads | deleted automatically, every 15 min (confirmed); row-less upload directories removed after 1 h | not configurable |
+
+### Phase D decisions, amended 2026-12-07: match OpenCloud, large video files
+
+Coleman, 2026-12-07: **"I want the same as when OpenCloud uses"**
+(match OpenCloud defaults), **"Delete expired uploads automatically"**
+and **"I may upload video files so let's make it more like
+OpenCloud"**. These replace the choices in the list above wherever the
+two disagree; the list is kept for its reasoning and its rejected
+alternatives. The OpenCloud side is OpenCloud 9.1.1 as read from
+docs.opencloud.eu, not measured. Table of every setting:
+[`../architecture/resumable-uploads.md` § OpenCloud parity](../architecture/resumable-uploads.md#opencloud-parity).
+
+- **Lifetime: 24 h from creation, not extended by activity.** Was 24 h
+  after the last byte. The cost named above (a slow, healthy upload can
+  expire mid-flight) is accepted; `OXICLOUD_TUS_UPLOAD_TTL_SECS` is the
+  remedy.
+- **No cap on the size of a resumable upload.**
+  `OXICLOUD_TUS_MAX_UPLOAD_SIZE` (new, `0` = none) replaces the shared
+  `OXICLOUD_MAX_UPLOAD_SIZE` on this door; `Tus-Max-Size` is sent only
+  with a cap. Quotas decide. The request limit per upload went from
+  10,000 to 100,000 (1 TB at 10 MB pieces): the one size bound left
+  that is not a quota, because the row holds one entry per request.
+- **No caps on unfinished uploads.** Both budgets default to `0` = none
+  (were 20 GiB per user, 100 GiB per tenant). What that gives up: an
+  account can now reserve disk up to its quota in declared size for 24
+  hours with uploads it never finishes, and those bytes are outside the
+  quota while they wait. The settings remain.
+- **A taken name becomes a new version** (`on_conflict=replace` is the
+  tus default; `rename` and `fail` per upload). Needs `Update` on the
+  existing file. The REST and WebDAV doors keep their defaults.
+  A folder of that name is NOT refused as in OpenCloud: OxiCloud lets a
+  file and a folder share a name on every door, and that rule was not
+  changed here.
+- **Stale copy: 412, unchanged.** `on_stale=conflicted_copy` stays
+  opt-in.
+- **Tenant administrators list and remove unfinished uploads**
+  (`/api/admin/tenant/uploads`), tenant-scoped; they still cannot
+  continue one. Replaces "no exception for administrators" for viewing
+  and removing only.
+- **Checksums:** `adler32` added (crate `adler2`, already in the
+  lockfile through `flate2`; 0BSD OR MIT OR Apache-2.0). Metadata keys
+  as OpenCloud's clients send them: `mtime` in Unix seconds, `checksum`
+  as `<algorithm> <hex>` of the whole file, verified at completion
+  (mismatch: 460, the upload is discarded). `ETag` and `OC-FileId` on
+  the completing response.
+- **Expired uploads are deleted automatically** (the job, every 15
+  minutes). Confirmed by Coleman; the deliberate difference from
+  OpenCloud, which waits for an administrator.
+- **WebDAV single PUT: no cap by default**
+  (`OXICLOUD_DIRECT_PUT_MAX_BYTES=0`, was 1 GiB). It streams to disk, so
+  a cap only decided who was refused. Kept as a setting.
+- **Kept at 10 GB, on purpose:** the REST multipart doors (the router's
+  body limit, shared with endpoints that buffer; one request cannot be
+  resumed), the delta upload (its commit holds the whole chunk list in
+  memory) and the deprecated REST chunked door (superseded by tus;
+  configurable).
+- **Quotas were not changed.** The 10 GiB default for new accounts is
+  now the first limit a large video meets.
+- **The web app sends files of 100 MiB and more through tus**
+  (`tusUpload.ts`: fetch, 10 MB pieces, resume after a dropped
+  connection and, by a remembered URL, after a reload). No new npm
+  dependency. Before, such a file went through the delta path under a
+  4-minute deadline with one retry and could not resume.
+- **A running completion renews its claim every minute.** Found while
+  removing the cap: the claim was renewed only before the write, so a
+  completion longer than 15 minutes could be taken over by the client's
+  own retry and never finish. Pinned by
+  `a_long_completion_keeps_its_claim_and_is_not_taken_over`.
+
+Follow-ups from this amendment:
+
+- **Capabilities advertising** (`files.tus_support`, `max_chunk_size`
+  10000000) and a WebDAV-path tus endpoint, so OpenCloud's own clients
+  find the door: phase E.
+- ~~Media metadata copies a whole video to `OXICLOUD_TEMP_DIR` to read
+  its header.~~ **Done 2026-12-07.** Capture dates (video, large
+  images), document creation dates and audio tags are parsed through
+  `BlobSeekReader`: ranged reads from the blob store, at most 4 MiB in
+  memory, nothing in the temp directory. Two whole-file copies remain,
+  both capped and both on purpose: the video thumbnail (ffmpeg needs a
+  local file; storage disk, 2048 MB cap kept) and the rescan job's
+  ffprobe check (temp directory, 512 MiB cap). Image thumbnails and
+  face indexing read a photo into memory with no byte cap of their own
+  (a pixel cap applies after decoding the header): not a video path,
+  not changed here.
+- **File and folder sharing a name.** OpenCloud refuses it; OxiCloud
+  allows it on every door. Changing it is a naming-rule change for all
+  doors, not a tus setting.
+- **Disk needed at completion is twice the upload** (pieces, then the
+  blob). Assembling straight from the pieces into chunks without a
+  second copy would remove that.
+- **The delta and multipart doors** could hand large files to tus on
+  the server side instead of refusing above 10 GB.
+
+## Phase D results
+
+Built on `29f39c35` (fork `main`, phases A to C).
+
+| Requirement | Result | Evidence |
+|---|---|---|
+| tus 1.0.0 core and creation, creation-with-upload, expiration, termination, checksum; every status code and header | Pass | `tests/api/tus_resumable_upload.hurl` (85 requests: 201, 204, 200, 400, 404, 409 + offset, 410, 412 + version, 413 + max size, 415, 460, and the headers of each); 423 in `resumable_upload_service_it.rs` |
+| Standard clients work unmodified | Pass | `tests/tus-clients/run.sh`: tus-js-client 4.3.1 (Node) and tuspy 1.1.0 (Python), each a chunked upload and an abort-and-resume, results byte-identical |
+| Resume after an interrupted `PATCH` | Pass | `tests/api/tus_resume_check.sh` (connection cut mid-body: 786,432 of 3,145,728 bytes kept, `HEAD` reports them, resume gives a byte-identical file); `the_offset_is_durable_and_an_upload_resumes_after_a_restart` |
+| Durable state in a tenant-scoped PostgreSQL table | Pass | `multi_tenant_db_isolation.rs` (RLS and composite keys with the runtime role, now including `storage.resumable_uploads`); `run.sh` step 60 row checks |
+| Creator only; other user and other tenant get the 404 of an unknown id, audited | Pass | `tus_resumable_upload.hurl` section 4 (other user, admin, unknown and malformed id, on HEAD/PATCH/DELETE); `60_resumable_uploads.hurl` sections 1 to 4; `run.sh` finds `not_creator`, `upload_of_other_tenant`, `unknown_upload` in the audit log |
+| Quotas at creation and at completion; `Tus-Max-Size`; in-flight bounds | Pass | integration tests `quota_is_checked_at_creation_and_again_at_completion`, `unfinished_uploads_are_bounded_per_user_and_per_tenant`; Hurl 413 + `Tus-Max-Size`; tenant L's 100-byte quota refuses at creation (507) in `60_resumable_uploads.hurl` |
+| Expiry job that pauses at a cursor | Pass | integration test (removal, pause with `partial_bytes_unlink_failed` and the cursor before the failed upload, orphan sweep, resume); `tus_resume_check.sh` part B and `61_resumable_expiry.hurl` (410 at once; the job removes row and bytes; another tenant's unexpired upload untouched) |
+| Conflict handling on tus completion: fail, rename, replace; stale 412; conflicted copy | Pass | `tus_resumable_upload.hurl` sections 6 and 7, including a name taken and a file changed while the upload was in flight |
+| Conflict options on the REST and WebDAV doors, defaults unchanged | Pass | `tests/api/upload_conflict_policies.hurl` (43 requests: multipart, by-hash, `PUT /content`, `/webdav`, `/remote.php/dav`, each default pinned next to the option); the existing `upload_conflict_resolution.hurl` passes unchanged |
+| Racing uploads, real concurrency | Pass | integration tests: 8 concurrent requests for one offset (exactly one accepted), two uploads completing for one name under `fail`, `rename` and `replace`, a completion cut off after its write adopted exactly once |
+| Tenant isolation of bytes | Pass | `run.sh` step 60: unfinished parts under `.tenants/<id>/.uploads/tus/` of the right tenant only, nothing in the shared directory, finished blobs in each tenant's namespace only |
+| Every refusal audited | Pass | `run.sh` greps `tus.access_rejected` (4 reasons), `tus.create_rejected` (`name_taken`, `above_max_size`, `base_version_changed`), `tus.append_rejected` (`checksum_mismatch`), `tus.upload_expired` |
+| OpenAPI and TS SDK | Pass | regenerated with `OXICLOUD_VERSION=0.10.1`; "macro and policy agree on every operation" |
+
+### Regression run (2026-12-06, NexusNode01, Docker Desktop + WSL)
+
+| Suite | Result | Baseline (phase C, same machine) |
+|---|---|---|
+| `just check` (fmt, clippy `-D warnings`) | clean | clean |
+| `just test` (unit) | 1,764 passed, 3 ignored | 1,752 passed |
+| `just test-integration` | lib 1,911 passed, 3 ignored; `multi_tenant_db_isolation` passed | lib 1,890 passed |
+| `just api-test` (`WOPI_MOCK_PORT=19100`) | main batch 168 of 168 files, 4,095 requests; every later phase passed, including `tus_resume_check.sh`; storage cleanup: nothing left on disk, every consistency job clean; WebDAV, drive-root WebDAV, OIDC and SSO-only chains passed; litmus not installed, skipped | 166 files, 3,965 requests |
+| `tests/multitenant/run.sh` | PASS: 11 Hurl files (12 runs), 320 requests, every DB, blob, byte-directory and log check | PASS: 10 files, 270 requests |
+| `tests/tus-clients/run.sh` | PASS: tus-js-client 4.3.1 (Node 24), tuspy 1.1.0 (Python 3.14); run natively in WSL rather than in containers | new |
+| Frontend (`npm ci`, `npm run check`, `npm run test:unit`) | clean; 1,159 passed, 2 skipped | same |
+| OpenAPI | spec and TS SDK regenerated (`OXICLOUD_VERSION=0.10.1`; plain `just gen-openapi` refuses without a release tag, as before); "macro and policy agree on every operation". `just check-openapi-gen` and the breaking-change check (`oasdiff`, not installed) were not run | regenerated |
+
+
+Found and fixed while building, each pinned by the test named:
+
+- **A tus upload aimed at an external mount's root folder would have
+  been stored in OxiCloud's own storage**, under a folder whose listing
+  comes from the provider: accepted, counted on quota, never visible.
+  Now refused at creation (`external_mounts_rest.hurl`). The chunked,
+  by-hash and delta doors have the same gap from before this phase; see
+  follow-ups.
+- **Three checks in `tests/multitenant/run.sh` could never fail**
+  (`! grep ...` under `set -e`, which ignores a negated command): no
+  panic in the server log, no blob access without a tenant, no share
+  token in the log. Rewritten as `if grep ...; then exit 1; fi`; all
+  three hold.
+
+### Phase D follow-ups
+
+- **Web UI.** The browser uploader still uses the chunked protocol; no
+  screen lists or cancels unfinished uploads.
+- **`concatenation` and `creation-defer-length`** (parallel parts,
+  streams of unknown length) are not offered.
+- **tus for upload-only drops.** A visitor's large file still has to
+  arrive in one request, under the drop's per-file cap.
+- **Unfinished uploads are local files.** Several instances need a
+  shared upload directory or sticky routing per upload.
+- **External mounts on the other doors.** `POST /api/uploads` (chunked),
+  by-hash and delta/commit do not check for a mount root either. Not
+  changed here (pre-existing, outside this phase); it should get the
+  same refusal or a provider stream.
+- **WebDAV `If-Match` is check-then-write** (pre-existing). The REST and
+  tus doors compare and write in one statement; the WebDAV doors could
+  use the same call.
+- **The per-user budget caps a single upload.** Raising
+  `OXICLOUD_MAX_UPLOAD_SIZE` above 20 GiB needs the budget raised too;
+  the server does not warn at start.
+- **10,000 requests per upload**, not configurable.
+- **WebDAV and the Nextcloud surface are still off in multi-tenant
+  mode** (phase E), so the WebDAV conflict option is single-tenant for
+  now.
 
 ## Phase C results
 

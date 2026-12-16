@@ -9,6 +9,7 @@ pub mod backend_reclaim_service;
 pub mod backend_rotate_service;
 pub mod blob_diagnostics;
 pub mod blob_handler;
+pub mod blob_seek_reader;
 pub mod blobs_consistency_service;
 pub mod cached_blob_backend;
 pub mod chunked_upload_service;
@@ -70,6 +71,8 @@ pub mod pg_acl_engine;
 #[cfg(feature = "plugins")]
 pub mod plugins;
 pub mod recent_recording_hook;
+pub mod resumable_upload_parts;
+pub mod resumable_uploads_expiry_service;
 pub mod retry_blob_backend;
 pub mod rt_ticket_store;
 pub mod s3_blob_backend;

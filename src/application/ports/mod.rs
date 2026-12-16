@@ -31,6 +31,7 @@ pub mod owner_departure_ports;
 pub mod plugin_ports;
 pub mod recent_ports;
 pub mod resource_access_hook;
+pub mod resumable_upload_ports;
 pub mod scope_ports;
 pub mod share_ports;
 pub mod storage_ports;

@@ -6,11 +6,14 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_lifecycle::{FileLifecycleHook, WriteSource};
 use crate::application::ports::file_ports::{FileUploadUseCase, StoredBlob};
 use crate::application::ports::resource_access_hook::ResourceAccessHook;
+use crate::application::ports::resumable_upload_ports::{SaveKind, StalePolicy};
 use crate::application::ports::storage_ports::{FileReadPort, FileWritePort, StorageUsagePort};
 use crate::application::services::storage_usage_service::StorageUsageService;
 use crate::common::errors::DomainError;
+use crate::domain::errors::ErrorKind;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
-use crate::domain::services::name_conflict::ConflictPolicy;
+use crate::domain::services::name_conflict::{ConflictPolicy, conflicted_copy_name};
+use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::repositories::pg::FileBlobReadRepository;
 use crate::infrastructure::repositories::pg::FileBlobWriteRepository;
 use crate::infrastructure::services::blob_handler::BlobHandler;
@@ -706,8 +709,382 @@ impl FileUploadService {
 }
 
 impl FileUploadService {
+    /// The live file holding `name` in `folder_id`, if any.
+    pub async fn find_file_id_by_name(
+        &self,
+        folder_id: &str,
+        name: &str,
+    ) -> Result<Option<String>, DomainError> {
+        self.file_write.find_file_id_by_name(folder_id, name).await
+    }
+
+    /// Give back the reference of an ingested blob that will not become
+    /// a file after all.
+    pub async fn discard_blob(&self, hash: &str) {
+        self.file_write.release_uncommitted_blob(hash).await;
+    }
+
+    /// Store an ingested blob as a new file named `name`, resolving a
+    /// name collision by `on_conflict`. Says how it was stored.
+    ///
+    /// Every create door funnels here (REST multipart, by-hash, delta,
+    /// chunked, drops, tus), so the three policies mean the same thing at
+    /// each of them:
+    ///
+    /// - `Fail`: 409 when another file holds the name (identical content
+    ///   is the idempotent re-upload and returns that file).
+    /// - `Rename`: the first free ` (2)`, ` (3)`, … sibling name.
+    /// - `Replace`: new content of the file that holds the name. That is
+    ///   an UPDATE of someone's file, so it goes through
+    ///   [`Self::update_file_content_by_id_with_perms`] and needs
+    ///   `Update` on it; the previous content becomes a version there.
+    ///
+    /// The caller has already checked `Create` on the folder. Consumes
+    /// `blob`'s reference on every path.
     #[allow(clippy::too_many_arguments)]
-    async fn upload_file_streaming_inner(
+    pub async fn save_new_file_resolving(
+        &self,
+        name: String,
+        folder_id: Option<String>,
+        content_type: String,
+        blob: StoredBlob,
+        caller_id: Uuid,
+        source_modified_at: Option<i64>,
+        on_conflict: ConflictPolicy,
+    ) -> Result<(FileDto, SaveKind), DomainError> {
+        let requested = normalize_storage_name(&name);
+        let (Some(fid), ConflictPolicy::Replace) = (folder_id.clone(), on_conflict) else {
+            let dto = self
+                .create_new_file(
+                    name,
+                    folder_id,
+                    content_type,
+                    blob,
+                    caller_id,
+                    source_modified_at,
+                    on_conflict,
+                )
+                .await?;
+            let kind = if dto.name == requested {
+                SaveKind::Created
+            } else {
+                SaveKind::Renamed
+            };
+            return Ok((dto, kind));
+        };
+
+        // The insert releases the reference when the name is taken, and
+        // the content must stay referenced for the update that follows:
+        // a second reference bridges the two (see
+        // `hold_extra_blob_reference`).
+        if let Err(e) = self.file_write.hold_extra_blob_reference(&blob.hash).await {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(e);
+        }
+        let hash = blob.hash.clone();
+        let size = blob.size;
+        match self
+            .create_new_file(
+                name.clone(),
+                Some(fid.clone()),
+                content_type,
+                blob,
+                caller_id,
+                source_modified_at,
+                ConflictPolicy::Fail,
+            )
+            .await
+        {
+            Ok(dto) => {
+                self.file_write.release_uncommitted_blob(&hash).await;
+                Ok((dto, SaveKind::Created))
+            }
+            Err(taken) if taken.kind == ErrorKind::AlreadyExists => {
+                let existing = match self.file_write.find_file_id_by_name(&fid, &name).await {
+                    Ok(Some(id)) => id,
+                    // Gone again between the insert and the lookup: report
+                    // the collision the insert saw; a retry will create.
+                    Ok(None) => {
+                        self.file_write.release_uncommitted_blob(&hash).await;
+                        return Err(taken);
+                    }
+                    Err(e) => {
+                        self.file_write.release_uncommitted_blob(&hash).await;
+                        return Err(e);
+                    }
+                };
+                let dto = self
+                    .update_file_content_by_id_with_perms(
+                        caller_id,
+                        &existing,
+                        StoredBlob {
+                            hash,
+                            size,
+                            is_new_blob: false,
+                        },
+                        source_modified_at,
+                        None,
+                    )
+                    .await?;
+                Ok((dto, SaveKind::Updated))
+            }
+            Err(e) => {
+                self.file_write.release_uncommitted_blob(&hash).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Swap an existing file's content, with a rule for the case where
+    /// the file changed since the writer read it (`expected_hash` no
+    /// longer matches).
+    ///
+    /// - [`StalePolicy::Fail`]: `PreconditionFailed` (412), exactly
+    ///   [`Self::update_file_content_by_id_with_perms`].
+    /// - [`StalePolicy::ConflictedCopy`]: the file is left as it is and
+    ///   the content is stored next to it as
+    ///   `<name> (conflicted copy <date> <user>).<ext>`. Needs `Create`
+    ///   on the file's folder and room in its quotas; when either is
+    ///   missing the answer stays the 412, so the option can never turn
+    ///   a refusal into something weaker than a refusal.
+    ///
+    /// Without `expected_hash` there is no precondition and the write is
+    /// the unconditional overwrite it always was (the old content is kept
+    /// as a version when versions are on).
+    ///
+    /// Shared by tus completion, `PUT /api/files/{id}/content` and the
+    /// WebDAV PUT doors. Consumes `blob`'s reference on every path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_file_content_resolving_with_perms(
+        &self,
+        caller_id: Uuid,
+        file_id: &str,
+        blob: StoredBlob,
+        source_modified_at: Option<i64>,
+        expected_hash: Option<&str>,
+        on_stale: StalePolicy,
+        actor: &str,
+    ) -> Result<(FileDto, SaveKind), DomainError> {
+        if on_stale == StalePolicy::Fail || expected_hash.is_none() {
+            return self
+                .update_file_content_by_id_with_perms(
+                    caller_id,
+                    file_id,
+                    blob,
+                    source_modified_at,
+                    expected_hash,
+                )
+                .await
+                .map(|dto| (dto, SaveKind::Updated));
+        }
+
+        if let Err(e) = self.file_write.hold_extra_blob_reference(&blob.hash).await {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(e);
+        }
+        let hash = blob.hash.clone();
+        let size = blob.size;
+        let stale = match self
+            .update_file_content_by_id_with_perms(
+                caller_id,
+                file_id,
+                blob,
+                source_modified_at,
+                expected_hash,
+            )
+            .await
+        {
+            Ok(dto) => {
+                self.file_write.release_uncommitted_blob(&hash).await;
+                return Ok((dto, SaveKind::Updated));
+            }
+            Err(e) if e.kind == ErrorKind::PreconditionFailed => e,
+            Err(e) => {
+                self.file_write.release_uncommitted_blob(&hash).await;
+                return Err(e);
+            }
+        };
+
+        // The update got as far as its compare-and-swap, so the caller
+        // holds `Update` on the file. What is left to decide is whether
+        // they may add a file beside it.
+        match self
+            .save_conflicted_copy(caller_id, file_id, &hash, size, source_modified_at, actor)
+            .await
+        {
+            Ok(dto) => Ok((dto, SaveKind::ConflictedCopy)),
+            Err(reason) => {
+                tracing::info!(
+                    target: "audit",
+                    event = "file.conflicted_copy_refused",
+                    reason = reason,
+                    caller_id = %caller_id,
+                    file_id = %file_id,
+                    "👮🏻‍♂️ stale update could not be kept as a conflicted copy; answering 412",
+                );
+                Err(stale)
+            }
+        }
+    }
+
+    /// Keep content that could NOT be written over `file_id` (the door
+    /// already found its precondition stale, e.g. a WebDAV `If-Match`
+    /// that no longer holds) as a conflicted copy next to the file.
+    ///
+    /// Needs what the refused write needed, `Update` on the file, plus
+    /// `Create` on its folder and room in its quotas. When the copy
+    /// cannot be stored the answer is the 412 the door would have given
+    /// without the option. Consumes `blob`'s reference on every path.
+    pub async fn save_stale_as_conflicted_copy_with_perms(
+        &self,
+        caller_id: Uuid,
+        file_id: &str,
+        blob: StoredBlob,
+        source_modified_at: Option<i64>,
+        actor: &str,
+    ) -> Result<FileDto, DomainError> {
+        let Some(authz) = &self.authorization else {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(DomainError::internal_error(
+                "FileUpload",
+                "conflicted copy requested without authorization engine wired",
+            ));
+        };
+        let Ok(file_uuid) = Uuid::parse_str(file_id) else {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(DomainError::not_found("File", file_id.to_string()));
+        };
+        if let Err(e) = authz
+            .require(
+                Subject::User(caller_id),
+                Permission::Update,
+                Resource::File(file_uuid),
+            )
+            .await
+        {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(e);
+        }
+        self.save_conflicted_copy(
+            caller_id,
+            file_id,
+            &blob.hash,
+            blob.size,
+            source_modified_at,
+            actor,
+        )
+        .await
+        .map_err(|reason| {
+            tracing::info!(
+                target: "audit",
+                event = "file.conflicted_copy_refused",
+                reason = reason,
+                caller_id = %caller_id,
+                file_id = %file_id,
+                "👮🏻‍♂️ stale update could not be kept as a conflicted copy; answering 412",
+            );
+            DomainError::precondition_failed("File", "content was modified concurrently")
+        })
+    }
+
+    /// The fallback half of
+    /// [`Self::update_file_content_resolving_with_perms`]. Owns one
+    /// reference on `hash` and releases it on every refusal. `Err` is the
+    /// audit reason.
+    async fn save_conflicted_copy(
+        &self,
+        caller_id: Uuid,
+        file_id: &str,
+        hash: &str,
+        size: u64,
+        source_modified_at: Option<i64>,
+        actor: &str,
+    ) -> Result<FileDto, &'static str> {
+        let refuse = |reason: &'static str| async move {
+            self.file_write.release_uncommitted_blob(hash).await;
+            Err(reason)
+        };
+        let (Some(authz), Some(file_read)) = (&self.authorization, &self.file_read) else {
+            return refuse("not_wired").await;
+        };
+        let Ok(file) = file_read.get_file(file_id).await else {
+            return refuse("file_gone").await;
+        };
+        let Some(folder_id) = file.folder_id().map(str::to_string) else {
+            return refuse("file_has_no_folder").await;
+        };
+        let Ok(folder_uuid) = Uuid::parse_str(&folder_id) else {
+            return refuse("file_has_no_folder").await;
+        };
+        if authz
+            .require(
+                Subject::User(caller_id),
+                Permission::Create,
+                Resource::Folder(folder_uuid),
+            )
+            .await
+            .is_err()
+        {
+            return refuse("no_create_permission_on_folder").await;
+        }
+        if let Some(quota) = self
+            .storage_usage_service
+            .as_ref()
+            .or_else(|| self.instant_upload.as_ref().map(|d| &d.quota))
+            && quota
+                .check_upload_quotas_by_folder(caller_id, folder_uuid, size)
+                .await
+                .is_err()
+        {
+            return refuse("quota_exceeded").await;
+        }
+
+        let name = conflicted_copy_name(
+            file.name(),
+            &chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            actor,
+        );
+        let mime = file.mime_type().to_string();
+        // `Rename`: a second conflicted copy on the same day by the same
+        // user gets " (2)" rather than a collision.
+        match self
+            .create_new_file(
+                name,
+                Some(folder_id),
+                mime,
+                StoredBlob {
+                    hash: hash.to_string(),
+                    size,
+                    is_new_blob: false,
+                },
+                caller_id,
+                source_modified_at,
+                ConflictPolicy::Rename,
+            )
+            .await
+        {
+            Ok(dto) => {
+                tracing::info!(
+                    target: "audit",
+                    event = "file.conflicted_copy_saved",
+                    reason = "base_version_changed",
+                    caller_id = %caller_id,
+                    file_id = %file_id,
+                    copy_id = %dto.id,
+                    "📝 stale update kept as a conflicted copy next to the file",
+                );
+                Ok(dto)
+            }
+            // `create_new_file` released the reference itself.
+            Err(_) => Err("copy_not_stored"),
+        }
+    }
+
+    /// One insert of a new file row plus everything that follows a create
+    /// (usage counters, lifecycle hook, recent, live event). `Replace` is
+    /// resolved by [`Self::save_new_file_resolving`] before it gets here.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_new_file(
         &self,
         name: String,
         folder_id: Option<String>,
@@ -758,6 +1135,30 @@ impl FileUploadService {
         }
 
         Ok(dto)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_file_streaming_inner(
+        &self,
+        name: String,
+        folder_id: Option<String>,
+        content_type: String,
+        blob: StoredBlob,
+        caller_id: Uuid,
+        source_modified_at: Option<i64>,
+        on_conflict: ConflictPolicy,
+    ) -> Result<FileDto, DomainError> {
+        self.save_new_file_resolving(
+            name,
+            folder_id,
+            content_type,
+            blob,
+            caller_id,
+            source_modified_at,
+            on_conflict,
+        )
+        .await
+        .map(|(dto, _)| dto)
     }
 }
 

@@ -376,10 +376,11 @@ impl FolderUseCase for FolderService {
         match self.mount_router.classify(parent_id) {
             ResolvedId::Regular => {}
             ResolvedId::MountRoot { cfg } => {
-                if dto.on_conflict == ConflictPolicy::Rename {
-                    return Err(DomainError::validation_error(
-                        "on_conflict=rename is not supported on external mounts",
-                    ));
+                if dto.on_conflict != ConflictPolicy::Fail {
+                    return Err(DomainError::validation_error(format!(
+                        "on_conflict={} is not supported on external mounts",
+                        dto.on_conflict.as_str()
+                    )));
                 }
                 self.require_mount_perm(&cfg, Permission::Create, caller_id)
                     .await?;
@@ -391,10 +392,11 @@ impl FolderUseCase for FolderService {
                 return Ok(mount_folder_dto(&cfg, parent_id, &stat));
             }
             ResolvedId::MountChild { cfg, node_id } => {
-                if dto.on_conflict == ConflictPolicy::Rename {
-                    return Err(DomainError::validation_error(
-                        "on_conflict=rename is not supported on external mounts",
-                    ));
+                if dto.on_conflict != ConflictPolicy::Fail {
+                    return Err(DomainError::validation_error(format!(
+                        "on_conflict={} is not supported on external mounts",
+                        dto.on_conflict.as_str()
+                    )));
                 }
                 self.require_mount_perm(&cfg, Permission::Create, caller_id)
                     .await?;

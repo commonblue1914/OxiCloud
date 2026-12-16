@@ -202,6 +202,10 @@ pub const KNOWN: &[(&str, &str)] = &[
         "storage",
         "OXICLOUD_SYNC_LOG_RETENTION_SWEEP_INTERVAL_HOURS",
     ),
+    ("storage", "OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_TENANT"),
+    ("storage", "OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_USER"),
+    ("storage", "OXICLOUD_TUS_MAX_UPLOAD_SIZE"),
+    ("storage", "OXICLOUD_TUS_UPLOAD_TTL_SECS"),
     // ── [features] ─────────────────────────────────────────────────────────
     ("features", "OXICLOUD_DROP_DEFAULT_MAX_FILE_BYTES"),
     ("features", "OXICLOUD_CONTENT_INDEX_DIR"),

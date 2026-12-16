@@ -640,7 +640,7 @@ fn empty_search_response() -> Json<serde_json::Value> {
 /// `/uploads/…`, and a small file above `direct_put_max_bytes` is a 413 on
 /// the direct PUT. Without it the client has no way to learn a lowered cap.
 fn advertised_max_chunk_size(storage: &crate::common::config::StorageConfig) -> u64 {
-    storage.chunk_max_bytes.min(storage.direct_put_max_bytes) as u64
+    storage.chunk_max_bytes.min(storage.direct_put_limit()) as u64
 }
 
 /// Build the capabilities JSON tree from its config inputs. Public
@@ -775,6 +775,15 @@ mod tests {
 
         storage.direct_put_max_bytes = 4 << 20;
         assert_eq!(advertised_max_chunk_size(&storage), 4 << 20);
+
+        // 0 = no direct-PUT cap (the default): it must not be advertised
+        // as a zero-byte chunk size, which would stop every desktop upload.
+        storage.direct_put_max_bytes = 0;
+        assert_eq!(advertised_max_chunk_size(&storage), 8 << 20);
+        assert_eq!(
+            advertised_max_chunk_size(&StorageConfig::default()),
+            StorageConfig::default().chunk_max_bytes as u64
+        );
     }
 
     #[test]

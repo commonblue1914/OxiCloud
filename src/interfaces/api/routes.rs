@@ -134,6 +134,9 @@ use crate::interfaces::api::handlers::i18n_handler::{
 };
 use crate::interfaces::api::handlers::search_handler::{search_resources, suggest_files};
 use crate::interfaces::api::handlers::trash_handler;
+use crate::interfaces::api::handlers::tus_handler::{
+    tus_create, tus_delete, tus_head, tus_options, tus_patch,
+};
 
 /// Creates root-level health check routes — mounted directly at `/`, not under `/api/`.
 /// (follow docker/kubernetes best practices)
@@ -654,6 +657,13 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .route("/{upload_id}", axum::routing::head(get_upload_status))
         .route("/{upload_id}/complete", post(complete_upload))
         .route("/{upload_id}", delete(cancel_upload))
+        // tus 1.0.0 (docs/architecture/resumable-uploads.md). Static
+        // `/tus` wins over `/{upload_id}` in the matcher.
+        .route("/tus", axum::routing::options(tus_options))
+        .route("/tus", post(tus_create))
+        .route("/tus/{id}", axum::routing::head(tus_head))
+        .route("/tus/{id}", axum::routing::patch(tus_patch))
+        .route("/tus/{id}", delete(tus_delete))
         .with_state(app_state.clone());
 
     // Create routes for deduplication endpoints.

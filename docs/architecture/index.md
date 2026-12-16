@@ -79,6 +79,7 @@ src/
 - [Owner Departure →](/architecture/owner-departure) — what happens to a user's files when an admin deactivates or deletes them: custody, whole-drive handover to a successor, and the quota rule that refuses rather than loses
 - [Public Links and Drops →](/architecture/public-links-and-drops) — tenant-bound link tokens, the per-tenant link policy, link controls, and upload-only drops: what an anonymous visitor can and cannot do, and how an anonymous upload is bounded
 - [File Versions →](/architecture/file-versions) — every content change keeps the replaced bytes as an immutable, tenant-scoped version; restore, retention, and why history counts against quota but never blocks a save
+- [Resumable Uploads and Conflict Handling →](/architecture/resumable-uploads) — tus 1.0.0 at `/api/uploads/tus`: durable offsets, creator-only access, quotas and budgets for unfinished uploads, expiry; and what every upload door does when a name is taken or a file changed (fail, rename, replace, conflicted copy)
 - [Backend Storage →](/architecture/backend-storage)
 - [Multi-Tenancy →](/architecture/multi-tenancy) — hostname-bound tenants on one server: task-scoped tenant context, row-level security with a non-owner runtime role, per-tenant blob namespaces and job runs; what is switched off in this mode
 - [Derived and Attached Blobs →](/architecture/derived-and-attached-blobs) — thumbnails, transcodes and uploaded previews: why content-keyed and file-keyed artifacts need separate tables

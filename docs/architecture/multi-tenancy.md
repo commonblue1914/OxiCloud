@@ -70,6 +70,8 @@ could not keep tenants apart must not start in a mode that promises it.
 - Public links and upload-only drops are served (M2 phase C) but are
   **off per tenant until its administrator enables them**; see
   [Public links](#public-links-and-drops-m2-phase-c).
+- Resumable uploads (tus, `/api/uploads/tus`) are served (M2 phase D);
+  see [Resumable uploads](#resumable-uploads-m2-phase-d).
 
 ## Credentials
 
@@ -180,6 +182,26 @@ administrators switch links and drops on and set the rules at
 off. An anonymous drop upload runs in the tenant's scope through the
 normal upload path, so it lands in the tenant's blob namespace and counts
 on its quotas. Details: [Public Links and Drops](public-links-and-drops.md).
+
+## Resumable uploads (M2 phase D)
+
+An upload exists only in the tenant it was created in, and only for its
+creator. Its row (`storage.resumable_uploads`) is tenant-scoped with RLS
+and tied to the creating user by a composite foreign key. On another
+tenant's hostname the upload's id answers like an id nobody has (404;
+audit `tus.access_rejected`, reason `upload_of_other_tenant`, found by
+a lookup that runs after the answer is decided). The bytes of an
+unfinished upload sit inside the tenant's storage root
+(`<storage>/.tenants/<tenant-id>/.uploads/tus/`); the finished file
+goes through the normal upload path into the tenant's blob namespace
+and counts on the user, drive and tenant quotas, which are checked when
+the upload is created and again when it completes. Unfinished uploads
+live 24 hours and can be bounded per user and per tenant
+(`OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_USER`, `..._PER_TENANT`; no cap
+by default, as in OpenCloud). A tenant's administrators list and clear
+them under `/api/admin/tenant/uploads`, and the
+expiry job runs once per tenant under that tenant's context. Details:
+[Resumable Uploads and Conflict Handling](resumable-uploads.md).
 
 ## Tenant administration
 

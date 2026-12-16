@@ -701,6 +701,17 @@ HURL_FILES=( \
   "$API_DIR/dedup_instant_upload_quota.hurl" \
   "$API_DIR/duplicate_name_conflict.hurl" \
   "$API_DIR/upload_conflict_resolution.hurl" \
+  # M2 phase D. The opt-in conflict rules on the REST and WebDAV doors
+  # (replace; conflicted copy), each next to the door's unchanged default.
+  # Own users, deleted at the end.
+  "$API_DIR/upload_conflict_policies.hurl" \
+  # M2 phase D. tus 1.0.0 on /api/uploads/tus: every status code and
+  # header. Own users, deleted at the end. Resume-after-cut-off and expiry
+  # are in tus_resume_check.sh, further down.
+  "$API_DIR/tus_resumable_upload.hurl" \
+  # Replacing a file over tus when the quota is nearly full: admitted on
+  # growth, history gives way, a new file that does not fit is 507.
+  "$API_DIR/tus_replace_quota.hurl" \
   "$API_DIR/trash_restore_duplicate.hurl" \
   "$API_DIR/trash_restore_quota.hurl" \
   "$API_DIR/trash_per_drive.hurl" \
@@ -856,6 +867,11 @@ selected thumb_import_check && bash "$API_DIR/thumb_import_check.sh"
 # create on a current build) and asserts the job converts it to real chunks
 # with the content intact.
 selected rechunk_legacy_check && bash "$API_DIR/rechunk_legacy_check.sh"
+
+# M2 phase D: a tus PATCH that is cut off and resumed, and an upload that
+# expires. BEFORE storage_cleanup_check, which requires an empty storage
+# directory at the end and so also proves no upload bytes are left behind.
+if selected tus_resume_check; then bash "$API_DIR/tus_resume_check.sh"; fi
 
 selected storage_cleanup_check && bash "$API_DIR/storage_cleanup_check.sh"
 

@@ -228,6 +228,13 @@ impl AppServiceFactory {
             .await,
         );
 
+        let resumable_part_store = Arc::new(
+            crate::infrastructure::services::resumable_upload_parts::ResumablePartStore::new(
+                &chunk_root,
+                std::path::Path::new(&self.storage_path),
+            ),
+        );
+
         // Image transcoding service for automatic WebP conversion
         let image_transcode_service = Arc::new(
             crate::infrastructure::services::image_transcode_service::ImageTranscodeService::new(
@@ -700,6 +707,7 @@ impl AppServiceFactory {
             audio_metadata_service,
             media_metadata_service,
             chunked_upload_service,
+            resumable_part_store,
             image_transcode_service,
             blob_handler,
             zip_service: None, // Placeholder - replaced after app services init
@@ -792,6 +800,9 @@ impl AppServiceFactory {
         );
 
         RepositoryServices {
+            resumable_upload_repository: Arc::new(
+                crate::infrastructure::repositories::pg::resumable_upload_pg_repository::ResumableUploadPgRepository::new(db_pool.clone()),
+            ),
             folder_repository,
             folder_repo_concrete,
             file_read_repository,
@@ -911,6 +922,31 @@ impl AppServiceFactory {
             }
             svc
         });
+
+        // Resumable (tus) uploads. Same write path as every other upload
+        // door: `file_upload_service` stores the assembled content.
+        let resumable_upload_service = Arc::new(
+            crate::application::services::resumable_upload_service::ResumableUploadService::new(
+                repos.resumable_upload_repository.clone(),
+                core.resumable_part_store.clone(),
+                file_upload_service.clone(),
+                repos.file_read_repository.clone(),
+                authz.clone(),
+                Some(storage_usage.clone()),
+                crate::application::ports::resumable_upload_ports::ResumableLimits {
+                    max_size: self.config.storage.tus_max_upload_size,
+                    ttl_secs: self.config.storage.tus_upload_ttl_secs,
+                    max_inflight_bytes_per_user: self
+                        .config
+                        .storage
+                        .tus_max_inflight_bytes_per_user,
+                    max_inflight_bytes_per_tenant: self
+                        .config
+                        .storage
+                        .tus_max_inflight_bytes_per_tenant,
+                },
+            ),
+        );
 
         // Delta-upload protocol — chunk negotiation over the same dedup
         // store. Bounded by the same whole-file ceiling as byte uploads.
@@ -1043,6 +1079,7 @@ impl AppServiceFactory {
             // Traits for abstraction
             folder_service,
             file_upload_service,
+            resumable_upload_service: Some(resumable_upload_service),
             delta_upload_service,
             file_retrieval_service,
             file_management_service,
@@ -1181,7 +1218,6 @@ impl AppServiceFactory {
         Some(Arc::new(AudioMetadataService::new(
             db_pool.clone(),
             dedup.clone(),
-            self.config.temp_dir.clone(),
         )))
     }
 
@@ -1192,11 +1228,7 @@ impl AppServiceFactory {
         db_pool: &Arc<PgPool>,
         dedup: &Arc<crate::infrastructure::services::blob_handler::BlobHandler>,
     ) -> Arc<MediaMetadataService> {
-        Arc::new(MediaMetadataService::new(
-            db_pool.clone(),
-            dedup.clone(),
-            self.config.temp_dir.clone(),
-        ))
+        Arc::new(MediaMetadataService::new(db_pool.clone(), dedup.clone()))
     }
 
     /// Creates the trash service
@@ -1850,6 +1882,24 @@ impl AppServiceFactory {
             &core.job_registry,
             &job_store_provider_dyn,
             Some(crate::infrastructure::services::backend_reclaim_service::RECLAIM_INTERVAL),
+        )
+        .await;
+
+        // Resumable (tus) uploads past their expiry, and upload bytes no
+        // row accounts for. Per tenant; pauses instead of reporting
+        // success when bytes cannot be removed.
+        let _ = Arc::new(
+            crate::infrastructure::services::resumable_uploads_expiry_service::ResumableUploadsExpiry::new(
+                Arc::new(
+                    crate::infrastructure::repositories::pg::resumable_upload_pg_repository::ResumableUploadPgRepository::new(maintenance_pool.clone()),
+                ),
+                core.resumable_part_store.clone(),
+            ),
+        )
+        .register_recoverable_job(
+            &core.job_registry,
+            &job_store_provider_dyn,
+            Some(crate::infrastructure::services::resumable_uploads_expiry_service::RESUMABLE_UPLOADS_EXPIRY_INTERVAL),
         )
         .await;
 
@@ -4367,6 +4417,9 @@ pub struct CoreServices {
     /// Image/video capture-metadata extractor (EXIF + container dates).
     pub media_metadata_service: Arc<MediaMetadataService>,
     pub chunked_upload_service: Arc<ChunkedUploadService>,
+    /// Part files of unfinished resumable (tus) uploads, per tenant.
+    pub resumable_part_store:
+        Arc<crate::infrastructure::services::resumable_upload_parts::ResumablePartStore>,
     pub image_transcode_service: Arc<ImageTranscodeService>,
     pub blob_handler: Arc<BlobHandler>,
     pub zip_service: Option<Arc<ZipService>>,
@@ -4434,6 +4487,9 @@ pub struct CoreServices {
 /// Container for repository services
 #[derive(Clone)]
 pub struct RepositoryServices {
+    /// Durable state of resumable (tus) uploads.
+    pub resumable_upload_repository:
+        Arc<crate::infrastructure::repositories::pg::resumable_upload_pg_repository::ResumableUploadPgRepository>,
     pub folder_repository: Arc<FolderDbRepository>,
     pub folder_repo_concrete: Arc<FolderDbRepository>,
     pub file_read_repository: Arc<FileBlobReadRepository>,
@@ -4464,6 +4520,9 @@ pub struct ApplicationServices {
     // Traits for abstraction
     pub folder_service: Arc<FolderService>,
     pub file_upload_service: Arc<FileUploadService>,
+    /// Resumable (tus) uploads: `/api/uploads/tus`.
+    pub resumable_upload_service:
+        Option<Arc<crate::application::services::resumable_upload_service::ResumableUploadService>>,
     /// File version history; `None` when `OXICLOUD_ENABLE_FILE_VERSIONS=false`.
     pub file_version_service:
         Option<Arc<crate::application::services::file_version_service::FileVersionService>>,

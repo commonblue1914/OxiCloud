@@ -27,6 +27,7 @@ pub mod pg_error;
 pub mod playlist_pg_repository;
 mod recent_changes_pg_repository;
 mod recent_items_pg_repository;
+pub mod resumable_upload_pg_repository;
 mod session_pg_repository;
 mod settings_pg_repository;
 pub mod share_drop_pg_repository;

@@ -5738,6 +5738,174 @@ mod rechunk_integration_tests {
         cleanup(&pool, &hash, &files).await;
     }
 
+    // ─── BlobSeekReader — parsers read ranges, not a temp copy ───
+
+    /// A chunked blob read back through `BlobSeekReader` is the blob, at
+    /// any offset, and costs only the blocks touched.
+    ///
+    /// The reader replaced `stream_blob_to_tempfile` under the metadata
+    /// extractors. Three things it must not get wrong: block boundaries
+    /// (a read is served from one block, so the caller sees short reads),
+    /// the last, partial block, and what it fetches. A seek alone must
+    /// fetch nothing, or "seek to the index at the end" would read the
+    /// file through.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn seek_reader_serves_ranges_of_a_cdc_blob() {
+        use crate::infrastructure::services::blob_seek_reader::{BLOCK_BYTES, BlobSeekReader};
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::atomic::Ordering;
+
+        let pool = test_pool().await;
+        let dir = TempDir::new().unwrap();
+        let svc = Arc::new(local_svc(&pool, &dir).await);
+
+        // 5 MiB and a bit: six blocks, the last one partial.
+        //
+        // The salt must be one no other test in this file uses. `content`
+        // differs between tests only in its tail, so two tests with one
+        // salt produce the same leading CHUNKS, and storing a chunk cancels
+        // its queued deletion (by design): with salt 91 this test made
+        // `manifest_dereference_defers_chunk_reclamation_to_gc` fail when
+        // the two overlapped.
+        let data = content(5 * 1024 * 1024 + 12_345, 147);
+        let (hash, files) = seed_legacy(&svc, &pool, &dir, &data, 1, "seek-reader", None).await;
+        svc.rechunk_legacy_blobs().await.expect("sweep");
+        assert!(manifest(&pool, &hash).await.is_some(), "CDC manifest");
+
+        let mut reader = BlobSeekReader::open(svc.clone(), &hash)
+            .await
+            .expect("open");
+        assert_eq!(reader.len(), data.len() as u64);
+        let fetched = reader.fetched_bytes();
+        let expected = data.clone();
+        tokio::task::spawn_blocking(move || {
+            let len = expected.len() as u64;
+            // Seeking fetches nothing.
+            reader.seek(SeekFrom::End(-100)).unwrap();
+            reader.seek(SeekFrom::Start(3)).unwrap();
+            assert_eq!(fetched.load(Ordering::Relaxed), 0, "a seek fetched data");
+
+            // The tail: only the last (partial) block is fetched.
+            reader.seek(SeekFrom::End(-100)).unwrap();
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, &expected[expected.len() - 100..]);
+            assert_eq!(fetched.load(Ordering::Relaxed), len % BLOCK_BYTES);
+            // Past the end reads nothing, as a file does.
+            reader.seek(SeekFrom::Start(len + 10)).unwrap();
+            assert_eq!(reader.read(&mut [0u8; 8]).unwrap(), 0);
+
+            // A span across a block boundary.
+            let at = BLOCK_BYTES - 50;
+            reader.seek(SeekFrom::Start(at)).unwrap();
+            let mut span = vec![0u8; 100];
+            reader.read_exact(&mut span).unwrap();
+            assert_eq!(span, &expected[at as usize..at as usize + 100]);
+            assert_eq!(
+                fetched.load(Ordering::Relaxed),
+                len % BLOCK_BYTES + 2 * BLOCK_BYTES,
+                "two more blocks for a span over one boundary",
+            );
+            // Read again: served from memory.
+            reader.seek(SeekFrom::Start(at)).unwrap();
+            reader.read_exact(&mut span).unwrap();
+            assert_eq!(
+                fetched.load(Ordering::Relaxed),
+                len % BLOCK_BYTES + 2 * BLOCK_BYTES
+            );
+
+            // And the whole thing, through the eviction of old blocks.
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut all = Vec::new();
+            reader.read_to_end(&mut all).unwrap();
+            assert!(all == expected, "full read differs from the blob");
+        })
+        .await
+        .expect("blocking reads");
+
+        cleanup(&pool, &hash, &files).await;
+    }
+
+    /// The capture date of a stored video is found by fetching its two
+    /// ends, with the index at the END of the file (what cameras write)
+    /// and at the start, plain and encrypted.
+    ///
+    /// The whole path the upload hook takes, against a real chunked blob:
+    /// `MediaMetadataService::extract_and_save` used to write the blob out
+    /// to `OXICLOUD_TEMP_DIR` first (a second copy of a 12 GiB video, in
+    /// RAM where `/tmp` is a tmpfs). 24 MiB here; the bound is in blocks,
+    /// so it does not depend on the size. The unit test
+    /// `a_huge_video_is_probed_by_reading_a_few_kilobytes` covers 12 GiB
+    /// against the parser alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stored_video_is_dated_by_fetching_its_ends_only() {
+        use crate::infrastructure::services::blob_seek_reader::{BLOCK_BYTES, BlobSeekReader};
+        use crate::infrastructure::services::media_metadata_service::{
+            MediaMetadataService, synthetic_video, video_capture_date,
+        };
+        use std::sync::atomic::Ordering;
+
+        let pool = test_pool().await;
+        for (label, moov_first, encrypted) in [
+            ("video-moov-end", false, false),
+            ("video-moov-start", true, false),
+            ("video-moov-end-enc", false, true),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let svc = Arc::new(if encrypted {
+                encrypted_svc(&pool, &dir).await
+            } else {
+                local_svc(&pool, &dir).await
+            });
+            let data = synthetic_video::file(&content(24 * 1024 * 1024, 149), moov_first);
+            let (hash, files) = seed_legacy(&svc, &pool, &dir, &data, 1, label, None).await;
+            svc.rechunk_legacy_blobs().await.expect("sweep");
+            assert!(manifest(&pool, &hash).await.is_some(), "CDC manifest");
+
+            // The parser over the reader: what it fetched is the measure.
+            let reader = BlobSeekReader::open(svc.clone(), &hash)
+                .await
+                .expect("open");
+            let fetched = reader.fetched_bytes();
+            let found = tokio::task::spawn_blocking(move || video_capture_date(reader))
+                .await
+                .expect("blocking parse");
+            assert_eq!(
+                found.map(|d| d.timestamp()),
+                Some(synthetic_video::VIDEO_CREATED_UNIX),
+                "{label}: creation time",
+            );
+            let fetched = fetched.load(Ordering::Relaxed);
+            assert!(
+                fetched <= 3 * BLOCK_BYTES,
+                "{label}: dating a {} byte video fetched {fetched} bytes",
+                data.len(),
+            );
+
+            // The service: same answer, stored against the content.
+            let media = MediaMetadataService::new(pool.clone(), svc.clone());
+            media
+                .extract_and_save(&hash, "video/mp4")
+                .await
+                .expect("extract_and_save");
+            let stored: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+                "SELECT created_at FROM storage.content_metadata WHERE source_hash = $1",
+            )
+            .bind(&hash)
+            .fetch_one(&*pool)
+            .await
+            .expect("content_metadata row");
+            assert_eq!(
+                stored.map(|d| d.timestamp()),
+                Some(synthetic_video::VIDEO_CREATED_UNIX),
+                "{label}: stored capture date",
+            );
+
+            let _ = media.delete_metadata_for_content(&hash).await;
+            cleanup(&pool, &hash, &files).await;
+        }
+    }
+
     /// Encrypted backend variant — proves the wrapper stack (decryption
     /// on read) is honoured. Same regression class: if a service reads
     /// raw ciphertext instead of going through BlobHandler, this fails.

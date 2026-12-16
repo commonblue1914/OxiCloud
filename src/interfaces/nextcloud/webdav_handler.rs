@@ -905,6 +905,7 @@ async fn handle_put(
         .await
         .ok();
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
+    let mut stale_copy_of: Option<String> = None;
 
     if let Some(value) = req
         .headers()
@@ -920,7 +921,19 @@ async fn handle_put(
         .and_then(|v| v.to_str().ok())
         && if_match_precondition_fails(value, current_etag)
     {
-        return Ok(precondition_failed_response());
+        // A stale `If-Match` is 412 unless the client asked for the upload
+        // to be kept next to the file
+        // (`X-OxiCloud-On-Stale: conflicted_copy`).
+        match (
+            crate::interfaces::upload_ingest::on_stale_from_headers(req.headers())?,
+            existing.as_ref(),
+        ) {
+            (
+                crate::application::ports::resumable_upload_ports::StalePolicy::ConflictedCopy,
+                Some(f),
+            ) => stale_copy_of = Some(f.id.clone()),
+            _ => return Ok(precondition_failed_response()),
+        }
     }
 
     // ── Existence-check depth (RFC 4918 §9.7.1) ───────────────────────
@@ -967,13 +980,11 @@ async fn handle_put(
     }
 
     // ── Direct PUT cap ───────────────────────────────────────────────
-    // We use `direct_put_max_bytes` (default 1 GiB), not `max_upload_size`
-    // (default 10 GB). Larger files must come through the chunked upload
-    // protocol (`/dav/uploads/...`) which is resumable on failure and
-    // bounded per-request by `chunk_max_bytes`. Trying to stream a
-    // multi-GB body through a single PUT is a footgun: a connection drop
-    // at 95 % loses everything.
-    let max_upload = state.core.config.storage.direct_put_max_bytes;
+    // `direct_put_max_bytes`, when the operator set one (default: none,
+    // as in OpenCloud). Nextcloud clients send large files through the
+    // chunked upload protocol (`/dav/uploads/...`) on their own, which is
+    // resumable and bounded per request by `chunk_max_bytes`.
+    let max_upload = state.core.config.storage.direct_put_limit();
 
     // Stream the body straight into the CDC chunk store — never buffer the
     // full upload in RAM and never spool it to disk. Chunking, hashing,
@@ -1016,6 +1027,20 @@ async fn handle_put(
             err.message,
             "QuotaExceeded",
         ));
+    }
+
+    if let Some(file_id) = stale_copy_of {
+        let copy = upload_service
+            .save_stale_as_conflicted_copy_with_perms(
+                session.user.id,
+                &file_id,
+                ingested.stored(),
+                oc_mtime,
+                &session.user.username,
+            )
+            .await
+            .map_err(AppError::from)?;
+        return Ok(crate::interfaces::upload_ingest::conflicted_copy_put_response(&copy));
     }
 
     // Single streaming path — handles both update and create internally,
@@ -1130,7 +1155,7 @@ async fn handle_patch(
         .get("If")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let max_upload = state.core.config.storage.direct_put_max_bytes;
+    let max_upload = state.core.config.storage.direct_put_limit();
 
     // ── Existence check ───────────────────────────────────────────────
     // Unlike PUT, PATCH requires an existing file — a partial update of

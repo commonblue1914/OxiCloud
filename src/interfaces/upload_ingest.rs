@@ -449,6 +449,38 @@ pub async fn stream_body_to_path(
     max_bytes: usize,
     checksum_alg: Option<ChecksumAlg>,
 ) -> Result<StreamedToPath, AppError> {
+    stream_body_to_path_inner(body, path, max_bytes, checksum_alg, false)
+        .await
+        .map(|(streamed, _)| streamed)
+}
+
+/// [`stream_body_to_path`] for a resumable-upload part (tus PATCH).
+///
+/// One difference: a body that breaks off mid-stream is **kept**. The
+/// bytes that did arrive are flushed and reported with
+/// `interrupted = Some(reason)`, so the caller can record them and the
+/// client resumes after them instead of re-sending. Nothing here makes
+/// them durable or part of the upload: the caller fsyncs the file and
+/// only then moves the upload's offset.
+///
+/// The size cap and I/O errors behave as in [`stream_body_to_path`]: the
+/// file is removed and the error returned.
+pub async fn stream_body_to_part(
+    body: Body,
+    path: &Path,
+    max_bytes: usize,
+    checksum_alg: Option<ChecksumAlg>,
+) -> Result<(StreamedToPath, Option<String>), AppError> {
+    stream_body_to_path_inner(body, path, max_bytes, checksum_alg, true).await
+}
+
+async fn stream_body_to_path_inner(
+    body: Body,
+    path: &Path,
+    max_bytes: usize,
+    checksum_alg: Option<ChecksumAlg>,
+    keep_interrupted: bool,
+) -> Result<(StreamedToPath, Option<String>), AppError> {
     // BufWriter coalesces the per-HTTP-frame writes (~16-64 KiB each) into
     // 512 KiB write(2)s — a bare tokio File dispatches one blocking-pool op
     // per frame (benches/UPLOAD-SPOOL.md). Same capacity as the dedup
@@ -485,10 +517,15 @@ pub async fn stream_body_to_path(
     let mut total_bytes: usize = 0;
     let mut stream = BodyStream::new(body);
     let mut hasher = checksum_alg.map(IncrementalHasher::new);
+    let mut interrupted = None;
 
     while let Some(frame_result) = stream.next().await {
         let frame = match frame_result {
             Ok(f) => f,
+            Err(e) if keep_interrupted => {
+                interrupted = Some(e.to_string());
+                break;
+            }
             Err(e) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(path).await;
@@ -523,12 +560,15 @@ pub async fn stream_body_to_path(
         .map_err(|e| AppError::internal_error(format!("Failed to flush chunk file: {e}")))?;
     drop(file);
 
-    Ok(StreamedToPath {
-        bytes_written: total_bytes as u64,
-        created_fresh,
-        checksum_hex: hasher.map(IncrementalHasher::finalize_hex),
-        alg: checksum_alg,
-    })
+    Ok((
+        StreamedToPath {
+            bytes_written: total_bytes as u64,
+            created_fresh,
+            checksum_hex: hasher.map(IncrementalHasher::finalize_hex),
+            alg: checksum_alg,
+        },
+        interrupted,
+    ))
 }
 
 /// Algorithm-agnostic incremental hasher used by [`stream_body_to_path`]
@@ -539,46 +579,115 @@ pub async fn stream_body_to_path(
 /// the full multi-MB chunk in one shot).
 pub enum IncrementalHasher {
     Md5(md5::Md5),
+    Sha1(sha1::Sha1),
     Sha256(sha2::Sha256),
     // Boxing — blake3::Hasher is ~1.7 KB on the stack while md5::Md5
     // (~100 bytes) and sha2::Sha256 (~100 bytes) are tiny; boxing the
     // outlier keeps the enum size proportional to the common case
     // rather than the worst case.
     Blake3(Box<blake3::Hasher>),
+    Adler32(adler2::Adler32),
 }
 
 impl IncrementalHasher {
     fn new(alg: ChecksumAlg) -> Self {
         match alg {
             ChecksumAlg::Md5 => Self::Md5(md5::Md5::new()),
+            ChecksumAlg::Sha1 => Self::Sha1(sha1::Sha1::new()),
             ChecksumAlg::Sha256 => Self::Sha256(sha2::Sha256::new()),
             ChecksumAlg::Blake3 => Self::Blake3(Box::new(blake3::Hasher::new())),
+            ChecksumAlg::Adler32 => Self::Adler32(adler2::Adler32::new()),
         }
     }
 
     fn update(&mut self, bytes: &[u8]) {
         match self {
             Self::Md5(h) => h.update(bytes),
+            Self::Sha1(h) => h.update(bytes),
             Self::Sha256(h) => h.update(bytes),
             Self::Blake3(h) => {
                 h.update(bytes);
             }
+            Self::Adler32(h) => h.write_slice(bytes),
         }
     }
 
     fn finalize_hex(self) -> String {
         match self {
             Self::Md5(h) => crate::common::fmt::hex_lower(&h.finalize()),
+            Self::Sha1(h) => crate::common::fmt::hex_lower(&h.finalize()),
             Self::Sha256(h) => crate::common::fmt::hex_lower(&h.finalize()),
             Self::Blake3(h) => h.finalize().to_hex().to_string(),
+            // Big-endian, as RFC 1950 writes it and as OpenCloud prints it.
+            Self::Adler32(h) => format!("{:08x}", h.checksum()),
         }
     }
+}
+
+// ── stale-update option shared by the save doors ─────────────────────
+
+/// Request header choosing what happens to an update whose precondition
+/// (`If-Match` / `expected_hash`) no longer holds: `fail` (the default,
+/// 412) or `conflicted_copy`. Accepted by `PUT /api/files/{id}/content`,
+/// both WebDAV PUT doors and tus.
+pub const ON_STALE_HEADER: &str = "x-oxicloud-on-stale";
+/// Response header saying how an upload was stored
+/// (`created` | `renamed` | `updated` | `conflicted_copy`).
+pub const SAVE_KIND_HEADER: &str = "x-oxicloud-save-kind";
+/// Response header carrying the id of the file a save produced when it
+/// is not the file the request addressed.
+pub const FILE_ID_HEADER: &str = "x-oxicloud-file-id";
+
+/// The stale-update rule a request asks for. Absent = `Fail`: no door
+/// keeps a conflicted copy unless the client asked for one.
+pub fn on_stale_from_headers(
+    headers: &axum::http::HeaderMap,
+) -> Result<crate::application::ports::resumable_upload_ports::StalePolicy, AppError> {
+    match headers.get(ON_STALE_HEADER).map(|v| v.to_str()) {
+        None => Ok(Default::default()),
+        Some(Ok(v)) => v.parse().map_err(AppError::bad_request),
+        Some(Err(_)) => Err(AppError::bad_request(format!(
+            "{ON_STALE_HEADER} is not valid text"
+        ))),
+    }
+}
+
+/// `201 Created` for a WebDAV PUT that was kept as a conflicted copy: the
+/// addressed file is untouched, the new file is named in the headers.
+pub fn conflicted_copy_put_response(
+    copy: &crate::application::dtos::file_dto::FileDto,
+) -> axum::response::Response<Body> {
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::CREATED)
+        .header(axum::http::header::ETAG, format!("\"{}\"", copy.etag))
+        .header(SAVE_KIND_HEADER, "conflicted_copy")
+        .header(FILE_ID_HEADER, copy.id.as_str())
+        .body(Body::empty())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    /// Adler-32 must come out as OpenCloud prints it (big-endian hex,
+    /// zero-padded), whatever the frame boundaries were.
+    #[test]
+    fn adler32_matches_the_reference_value_across_frames() {
+        let mut whole = IncrementalHasher::new(ChecksumAlg::Adler32);
+        whole.update(b"hello world");
+        assert_eq!(whole.finalize_hex(), "1a0b045d");
+        let mut split = IncrementalHasher::new(ChecksumAlg::Adler32);
+        split.update(b"hello");
+        split.update(b" world");
+        assert_eq!(split.finalize_hex(), "1a0b045d");
+        // Empty input: the initial value 1, padded to eight digits.
+        assert_eq!(
+            IncrementalHasher::new(ChecksumAlg::Adler32).finalize_hex(),
+            "00000001"
+        );
+    }
 
     #[tokio::test]
     async fn stream_body_to_path_caps_oversized() {

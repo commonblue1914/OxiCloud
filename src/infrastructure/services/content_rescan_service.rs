@@ -1486,7 +1486,6 @@ mod tests {
             Arc::new(MediaMetadataService::new(
                 pool.clone(),
                 Arc::new(BlobHandler::new_for_test(pool.clone())),
-                std::env::temp_dir(),
             )),
             None,
             std::env::temp_dir(),
@@ -1907,11 +1906,7 @@ mod integration_tests {
             crate::infrastructure::scheduler::PgJobStoreProvider::new(pool.clone()),
         );
         let dedup = Arc::new(BlobHandler::new_for_test(pool.clone()));
-        let media = Arc::new(MediaMetadataService::new(
-            pool.clone(),
-            dedup.clone(),
-            std::env::temp_dir(),
-        ));
+        let media = Arc::new(MediaMetadataService::new(pool.clone(), dedup.clone()));
         let handler: Arc<dyn RecoverableJobHandler> = Arc::new(ContentRescan::new(
             pool.clone(),
             dedup,
@@ -2265,11 +2260,7 @@ mod integration_tests {
             crate::infrastructure::scheduler::PgJobStoreProvider::new(pool.clone()),
         );
         let dedup = Arc::new(BlobHandler::new_for_test(pool.clone()));
-        let media = Arc::new(MediaMetadataService::new(
-            pool.clone(),
-            dedup.clone(),
-            std::env::temp_dir(),
-        ));
+        let media = Arc::new(MediaMetadataService::new(pool.clone(), dedup.clone()));
         let handler: Arc<dyn RecoverableJobHandler> = Arc::new(ContentRescan::new(
             pool.clone(),
             dedup,

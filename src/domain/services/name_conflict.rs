@@ -43,6 +43,11 @@ pub enum ConflictPolicy {
     /// Atomically pick the first free disambiguated sibling name (` (2)`,
     /// ` (3)`, …) and create the new resource there.
     Rename,
+    /// Files only: store the upload as new content of the file that holds
+    /// the name. The previous content becomes a version (when versions
+    /// are on), and the caller needs update permission on that file.
+    /// Never the default of any door. Folders refuse it.
+    Replace,
 }
 
 impl ConflictPolicy {
@@ -50,6 +55,7 @@ impl ConflictPolicy {
         match self {
             ConflictPolicy::Fail => "fail",
             ConflictPolicy::Rename => "rename",
+            ConflictPolicy::Replace => "replace",
         }
     }
 }
@@ -61,8 +67,9 @@ impl FromStr for ConflictPolicy {
         match s.trim() {
             "fail" => Ok(ConflictPolicy::Fail),
             "rename" => Ok(ConflictPolicy::Rename),
+            "replace" => Ok(ConflictPolicy::Replace),
             other => Err(format!(
-                "Invalid conflict policy '{other}': expected 'fail' or 'rename'"
+                "Invalid conflict policy '{other}': expected 'fail', 'rename' or 'replace'"
             )),
         }
     }
@@ -155,9 +162,61 @@ pub fn conflict_candidates(
     })
 }
 
+/// Longest user label kept in a conflicted-copy name.
+const CONFLICTED_COPY_USER_MAX: usize = 48;
+
+/// Name for content that could not be written over `name` because the
+/// file had changed since the writer last read it:
+/// `report.pdf` → `report (conflicted copy 2026-12-06 dana).pdf`.
+///
+/// The extension rules are the ones [`conflict_candidate_name`] uses. The
+/// user label is reduced to characters that are safe in a file name on
+/// every client platform; the date is the server's, `YYYY-MM-DD`. If the
+/// result is taken as well, callers save it with
+/// [`ConflictPolicy::Rename`], which appends ` (2)`, ` (3)`, ….
+pub fn conflicted_copy_name(name: &str, date: &str, user: &str) -> String {
+    let norm = normalize_storage_name(name);
+    let label: String = user
+        .chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        .take(CONFLICTED_COPY_USER_MAX)
+        .collect();
+    let label = label.trim();
+    let label = if label.is_empty() { "unknown" } else { label };
+    let (stem, ext) = split_stem_and_extension(&norm);
+    format!("{stem} (conflicted copy {date} {label}){ext}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicted_copy_names_keep_the_extension_and_clean_the_user() {
+        assert_eq!(
+            conflicted_copy_name("report.pdf", "2026-12-06", "dana"),
+            "report (conflicted copy 2026-12-06 dana).pdf"
+        );
+        assert_eq!(
+            conflicted_copy_name("backup.tar.gz", "2026-12-06", "a/b:c"),
+            "backup (conflicted copy 2026-12-06 abc).tar.gz"
+        );
+        assert_eq!(
+            conflicted_copy_name(".env", "2026-12-06", "  "),
+            ".env (conflicted copy 2026-12-06 unknown)"
+        );
+    }
+
+    #[test]
+    fn replace_parses_and_prints() {
+        assert_eq!(
+            "replace".parse::<ConflictPolicy>(),
+            Ok(ConflictPolicy::Replace)
+        );
+        assert_eq!(ConflictPolicy::Replace.as_str(), "replace");
+    }
 
     #[test]
     fn file_candidates_preserve_single_extension() {

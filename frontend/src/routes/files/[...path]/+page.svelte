@@ -35,6 +35,7 @@
 		throwFromDedupAnswer,
 		tryDeltaUpload
 	} from '$lib/api/endpoints/deltaUpload';
+	import { TUS_UPLOAD_MIN_SIZE, tusUpload, type TusTarget } from '$lib/api/endpoints/tusUpload';
 	import {
 		buildExecutionPlan,
 		type ConflictResolution,
@@ -667,8 +668,23 @@
 	}
 
 	/**
+	 * Large files go through the resumable (tus) upload: it survives a
+	 * dropped connection and continues after a page reload when the same
+	 * file is chosen again. `null` = use the other paths.
+	 */
+	function resumableTarget(item: ResolvedTransferItem): TusTarget | null {
+		if (item.file.size < TUS_UPLOAD_MIN_SIZE) return null;
+		if (item.mode === 'replace') {
+			return { kind: 'replace', fileId: item.fileId, expectedHash: item.expectedHash };
+		}
+		if (!item.folderId) return null;
+		return { kind: 'create', folderId: item.folderId, onConflict: item.onConflict };
+	}
+
+	/**
 	 * Upload or replace one file through the best available path, returning the
 	 * bytes saved by deduplication (0 when the body was sent in full). Order:
+	 *   0. Resumable (tus) upload — files of 100 MiB and more.
 	 *   1. Instant by-hash create/replace — zero bytes when `ownedHash` is set.
 	 *   2. Delta upload — sub-file CDC dedup for large files (>= 8 MB).
 	 *   3. Plain byte upload / PUT `/content` — fallback when neither applies.
@@ -681,6 +697,11 @@
 		signal?: AbortSignal
 	): Promise<number> {
 		if (signal?.aborted) throw signal.reason ?? new Error('upload cancelled');
+		const tusTarget = resumableTarget(item);
+		if (tusTarget) {
+			await tusUpload(item.file, tusTarget, report, signal);
+			return 0;
+		}
 		if (item.mode === 'replace') {
 			const dedup =
 				(ownedHash
@@ -733,6 +754,9 @@
 		ownedHash: string | null,
 		signal?: AbortSignal
 	): Promise<number> {
+		// A resumable upload paces and retries itself, for as long as a
+		// multi-gigabyte file takes: no deadline, no second attempt from 0.
+		if (resumableTarget(item)) return await uploadOneFile(item, report, ownedHash, signal);
 		try {
 			return await withTimeout(uploadOneFile(item, report, ownedHash, signal), FILE_BACKSTOP_MS);
 		} catch (e) {

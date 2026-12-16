@@ -12,7 +12,7 @@ import type { FileItem } from '$lib/api/types';
  * `+page.svelte:756`) keeps working. Non-upload endpoints call
  * `apiErrorFromResponse` directly.
  */
-async function uploadErrorFromResponse(
+export async function uploadErrorFromResponse(
 	response: Response,
 	resource: string
 ): Promise<ApiError & { isQuota: boolean }> {

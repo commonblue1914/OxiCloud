@@ -34,13 +34,24 @@ pub const CHUNKED_UPLOAD_THRESHOLD: usize = 10 * 1024 * 1024;
 ///   layer, so the chunk-level integrity check and the assembled-file
 ///   dedup hash use the same algorithm when clients opt in.
 ///
-/// Skipped intentionally: SHA-1 (deprecated, broken), CRC32 (too weak for
-/// integrity claims). Both can be added if a real client need appears.
+/// `Sha1` exists for one door only: the tus checksum extension, whose
+/// specification makes SHA-1 the algorithm every server must accept. It is
+/// a transport-integrity check there, like MD5 here. [`ChecksumAlg::parse`]
+/// does not accept it, so the chunked-upload doors are unchanged; tus
+/// parses its own names with [`ChecksumAlg::parse_tus`].
+///
+/// `Adler32` is tus-only too: it is the checksum OpenCloud's clients and
+/// server use by default, so parity needs it. Even weaker than MD5; it
+/// catches transport damage and nothing else.
+///
+/// Skipped intentionally: CRC32 (too weak for integrity claims).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumAlg {
     Md5,
+    Sha1,
     Sha256,
     Blake3,
+    Adler32,
 }
 
 impl ChecksumAlg {
@@ -57,11 +68,40 @@ impl ChecksumAlg {
         }
     }
 
+    /// Algorithm names of the tus checksum extension (`Upload-Checksum`),
+    /// which are case-sensitive lowercase tokens.
+    pub fn parse_tus(s: &str) -> Option<Self> {
+        match s {
+            "sha1" => Some(Self::Sha1),
+            "sha256" => Some(Self::Sha256),
+            "md5" => Some(Self::Md5),
+            "blake3" => Some(Self::Blake3),
+            "adler32" => Some(Self::Adler32),
+            _ => None,
+        }
+    }
+
+    /// Length of this algorithm's digest as lowercase hex.
+    pub fn hex_len(self) -> usize {
+        match self {
+            Self::Adler32 => 8,
+            Self::Md5 => 32,
+            Self::Sha1 => 40,
+            Self::Sha256 | Self::Blake3 => 64,
+        }
+    }
+
+    /// What `Tus-Checksum-Algorithm` advertises; everything
+    /// [`Self::parse_tus`] accepts.
+    pub const TUS_ALGORITHMS: &'static str = "sha1,sha256,md5,blake3,adler32";
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Md5 => "md5",
+            Self::Sha1 => "sha1",
             Self::Sha256 => "sha256",
             Self::Blake3 => "blake3",
+            Self::Adler32 => "adler32",
         }
     }
 }
