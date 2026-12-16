@@ -30,6 +30,16 @@ If yes, it goes in the database. Magic-link tokens are the clear case: they
 are issued, emailed, and redeemed later from a browser that may be on
 another device — the opposite of a handshake.
 
+## Keyed by tenant
+
+In multi-tenant mode two tenants can have a user of the same name, and
+in-process maps are outside the database's row-level security. So a
+process-wide map of credentials is keyed by tenant, never by username
+alone. The pending login flows, the Basic-auth cache, the failed-login
+lockout and the back-off of failing clients all carry the tenant since M2
+phase E
+([Multi-Tenancy](multi-tenancy.md#client-credentials)); a new store must too.
+
 ## What in-process state costs
 
 **A restart drops it, and that is usually fine.** A pending NextCloud

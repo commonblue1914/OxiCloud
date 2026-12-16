@@ -16,7 +16,9 @@
 //!    ([`multi_tenant_route_allowed`]) — deny by default, so a route added
 //!    later is unreachable in multi-tenant mode until someone has checked it
 //!    is tenant-safe and listed it;
-//! 3. runs the rest of the request, INCLUDING the polling of its response
+//! 3. refuses a WebDAV COPY or MOVE whose `Destination` names another host
+//!    ([`destination_is_elsewhere`]);
+//! 4. runs the rest of the request, INCLUDING the polling of its response
 //!    body, inside `tenant_context::scope`, so every database connection it
 //!    checks out carries the tenant (see `infrastructure::db`).
 //!
@@ -43,7 +45,9 @@ pub struct TenantLayerState {
     pub directory: Arc<dyn TenantDirectoryPort>,
 }
 
-fn request_hostname(req: &Request) -> Option<String> {
+/// The hostname the tenant is looked up by, and the same host with the
+/// port the client used (`a.example.test:8443`) for URLs handed back to it.
+fn request_host(req: &Request) -> Option<(String, String)> {
     let raw = req
         .uri()
         .authority()
@@ -55,8 +59,52 @@ fn request_hostname(req: &Request) -> Option<String> {
                 .map(str::to_string)
         })?;
     // An authority may carry userinfo; a Host header never should.
-    let raw = raw.rsplit('@').next().unwrap_or(&raw).to_string();
-    normalize_hostname(&raw)
+    let raw = raw.rsplit('@').next().unwrap_or(&raw).trim().to_string();
+    let hostname = normalize_hostname(&raw)?;
+    // Rebuilt from the normalised name, never echoed: the value ends up in
+    // URLs sent to clients.
+    let port = raw
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .filter(|port| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()));
+    let authority = match port {
+        Some(port) => format!("{hostname}:{port}"),
+        None => hostname.clone(),
+    };
+    Some((hostname, authority))
+}
+
+/// Whether a COPY or MOVE names a `Destination` on another host.
+///
+/// The WebDAV handlers read the destination's PATH and ignore its host. On
+/// one server for one organisation that forgives a proxy that rewrites
+/// hostnames. Here every hostname is a tenant: a request to tenant A that
+/// asks for a move to `https://b.example/webdav/x` would be carried out
+/// inside A and reported as a success. It is refused with the 502 that
+/// RFC 4918 §9.8.5 and §9.9.4 give a destination on another server.
+fn destination_is_elsewhere(req: &Request, hostname: &str) -> bool {
+    if !matches!(req.method().as_str(), "COPY" | "MOVE") {
+        return false;
+    }
+    let Some(destination) = req
+        .headers()
+        .get("destination")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let destination = destination.trim();
+    let rest = match destination.split_once("://") {
+        // `/webdav/a://b` is a path: a scheme has no slash before it.
+        Some((scheme, rest)) if !scheme.contains('/') => rest,
+        _ => match destination.strip_prefix("//") {
+            Some(rest) => rest,
+            None => return false,
+        },
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    normalize_hostname(authority).as_deref() != Some(hostname)
 }
 
 fn plain(status: StatusCode, msg: &'static str) -> Response {
@@ -68,7 +116,7 @@ pub async fn tenant_layer(
     req: Request,
     next: Next,
 ) -> Response {
-    let Some(hostname) = request_hostname(&req) else {
+    let Some((hostname, authority)) = request_host(&req) else {
         tracing::info!(
             target: "audit",
             event = "tenancy.request_rejected",
@@ -128,8 +176,23 @@ pub async fn tenant_layer(
         );
         return plain(StatusCode::NOT_FOUND, "Not available on this server");
     }
+    if destination_is_elsewhere(&req, &hostname) {
+        tracing::info!(
+            target: "audit",
+            event = "tenancy.request_rejected",
+            reason = "destination_on_other_host",
+            tenant_id = %tenant.id,
+            hostname = %hostname,
+            method = %req.method(),
+            "👮🏻‍♂️ COPY/MOVE to another host refused",
+        );
+        return plain(
+            StatusCode::BAD_GATEWAY,
+            "The destination is on another server",
+        );
+    }
     let id = tenant.id;
-    let response = tenant_context::scope(id, next.run(req)).await;
+    let response = tenant_context::request_scope(id, &authority, next.run(req)).await;
     response.map(|body| {
         Body::new(TenantScopedBody {
             tenant: id,
@@ -174,27 +237,60 @@ impl HttpBody for TenantScopedBody {
 /// Every surface listed here has been checked to keep its data inside the
 /// request's tenant: it reads and writes only through row-level-security
 /// tables and the tenant-routed blob backend, and holds no process-wide
-/// cache keyed without the tenant. A surface NOT listed — WebDAV, CalDAV,
-/// CardDAV, the Nextcloud API, WOPI, the message bus, search,
-/// dedup probes, batch/ZIP, instance settings — has at least one
-/// process-wide index, cache or credential type that is not tenant-aware
-/// yet, so it stays off until it is fixed and added here with a test.
+/// cache keyed without the tenant. A surface NOT listed — CalDAV, CardDAV,
+/// WOPI, the message bus, search, dedup probes, batch/ZIP, instance
+/// settings — has at least one process-wide index, cache or credential
+/// type that is not tenant-aware yet, so it stays off until it is fixed
+/// and added here with a test.
 ///
 /// The default tenant additionally keeps instance administration and the
 /// tenant management endpoints: it is the platform operator's tenant.
 pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId) -> bool {
     let path = path.trim_end_matches('/');
     let api = path == "/api" || path.starts_with("/api/");
+    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
     if !api {
-        // Outside /api only the SPA shell and its static assets: GET/HEAD,
+        // File sync clients (M2 phase E): WebDAV, and the Nextcloud API's
+        // files, trash, versions, chunked uploads, account and pairing
+        // doors. Their credentials are app passwords, which row-level
+        // security confines to the tenant that minted them. Listed leaf by
+        // leaf: a bare `/remote.php` would also open what is added under
+        // it later.
+        const SYNC_DOORS: &[&str] = &[
+            "/webdav",
+            "/status.php",
+            "/remote.php/webdav",
+            "/remote.php/dav/files",
+            "/remote.php/dav/uploads",
+            "/remote.php/dav/trashbin",
+            "/remote.php/dav/versions",
+            "/remote.php/dav/avatars",
+            "/ocs/v1.php/cloud",
+            "/ocs/v2.php/cloud",
+            "/ocs/v1.php/core/apppassword",
+            "/ocs/v2.php/core/apppassword",
+            "/ocs/v2.php/apps/notifications",
+            "/ocs/v2.php/apps/recommendations",
+            "/ocs/v2.php/apps/files_sharing",
+            // Answers an empty result: there is no search index here.
+            "/ocs/v2.php/search",
+            "/index.php/204",
+            "/index.php/login/v2",
+            "/index.php/core/preview",
+            "/index.php/avatar",
+            "/login/v2",
+        ];
+        // `/remote.php/dav` itself is a static discovery answer.
+        if path == "/remote.php/dav" || SYNC_DOORS.iter().any(|p| under(p)) {
+            return true;
+        }
+        // Otherwise only the SPA shell and its static assets: GET/HEAD,
         // and none of the protocol doors that share the origin.
         const PROTOCOL_DOORS: &[&str] = &[
-            "/webdav",
             "/caldav",
             "/carddav",
             "/remote.php",
             "/ocs",
-            "/status.php",
             "/index.php",
             "/public.php",
             "/ocm",
@@ -203,13 +299,9 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
             "/.well-known",
             "/magic",
         ];
-        let door = PROTOCOL_DOORS
-            .iter()
-            .any(|d| path == *d || path.starts_with(&format!("{d}/")));
-        return !door && (method == Method::GET || method == Method::HEAD);
+        return !PROTOCOL_DOORS.iter().any(|p| under(p))
+            && (method == Method::GET || method == Method::HEAD);
     }
-
-    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
 
     // Platform operator surfaces: default tenant only. First-run setup
     // creates the platform owner and records "initialized" in the
@@ -254,6 +346,10 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
         "/api/auth/sessions",
         "/api/auth/dpop",
         "/api/auth/opaque",
+        // App passwords for sync clients, and the browser half of the
+        // Nextcloud pairing (M2 phase E).
+        "/api/auth/app-passwords",
+        "/api/auth/pending-flow",
         // Anonymous bootstrap data for the SPA.
         "/api/config",
         "/api/status",
@@ -324,11 +420,25 @@ mod tests {
     #[test]
     fn disabled_surfaces_are_refused_for_every_tenant() {
         for (m, p) in [
-            (Method::from_bytes(b"PROPFIND").unwrap(), "/webdav/x"),
-            (Method::GET, "/webdav/x"),
-            (Method::GET, "/remote.php/dav/files/u"),
-            (Method::GET, "/ocs/v2.php/cloud/capabilities"),
-            (Method::GET, "/status.php"),
+            (Method::from_bytes(b"PROPFIND").unwrap(), "/caldav/u/"),
+            (Method::from_bytes(b"PROPFIND").unwrap(), "/carddav/u/"),
+            (
+                Method::from_bytes(b"PROPFIND").unwrap(),
+                "/remote.php/dav/calendars/u/",
+            ),
+            (
+                Method::from_bytes(b"PROPFIND").unwrap(),
+                "/remote.php/dav/principals/users/u/",
+            ),
+            (Method::GET, "/remote.php"),
+            (Method::GET, "/remote.php/something-added-later"),
+            (Method::GET, "/ocs/v2.php/apps/added_later"),
+            (Method::GET, "/index.php"),
+            (Method::GET, "/index.php/apps/files"),
+            (Method::GET, "/public.php/webdav"),
+            // A prefix is whole path segments.
+            (Method::PUT, "/webdavious/x"),
+            (Method::GET, "/remote.php/dav/filesystem/u"),
             (Method::POST, "/wopi/files/1/contents"),
             (Method::GET, "/api/search"),
             (Method::GET, "/api/dedup/check/abc"),
@@ -349,7 +459,7 @@ mod tests {
             (Method::POST, "/api/rt/ticket"),
             (Method::POST, "/api/auth/register"),
             (Method::POST, "/api/auth/magic-link"),
-            (Method::POST, "/api/auth/app-passwords"),
+            (Method::POST, "/api/auth/device/authorize"),
             (Method::POST, "/api/address-books/system/contacts"),
             (Method::GET, "/api/address-books"),
             (Method::GET, "/api/calendars"),
@@ -363,6 +473,85 @@ mod tests {
                 "{m} {p}"
             );
         }
+    }
+
+    /// M2 phase E: file sync clients work on every tenant's hostname. M1
+    /// refused all of these (they were in the list above); what replaced
+    /// the refusal is that app passwords, pairings, locks and chunk
+    /// sessions each carry their tenant, pinned in
+    /// `tests/multitenant/70_*.hurl`.
+    #[test]
+    fn file_sync_doors_are_open_to_every_tenant() {
+        let verb = |v: &str| Method::from_bytes(v.as_bytes()).unwrap();
+        for (m, p) in [
+            ("PROPFIND", "/webdav"),
+            ("PUT", "/webdav/a/b.txt"),
+            ("LOCK", "/webdav/a/b.txt"),
+            ("PROPFIND", "/remote.php/dav"),
+            ("PROPFIND", "/remote.php/dav/files/u/"),
+            ("MOVE", "/remote.php/dav/uploads/u/1/.file"),
+            ("DELETE", "/remote.php/dav/trashbin/u/trash"),
+            ("COPY", "/remote.php/dav/versions/u/versions/1/2"),
+            ("GET", "/remote.php/dav/avatars/u/128.png"),
+            ("GET", "/remote.php/webdav/a"),
+            ("GET", "/status.php"),
+            ("GET", "/ocs/v1.php/cloud/capabilities"),
+            ("GET", "/ocs/v2.php/cloud/user"),
+            ("DELETE", "/ocs/v2.php/core/apppassword"),
+            ("GET", "/ocs/v2.php/apps/files_sharing/api/v1/sharees"),
+            ("GET", "/index.php/204"),
+            ("POST", "/index.php/login/v2"),
+            ("POST", "/index.php/login/v2/poll"),
+            ("POST", "/login/v2/poll"),
+            ("GET", "/login/v2/flow/token"),
+            ("GET", "/index.php/core/preview"),
+            ("POST", "/api/auth/app-passwords"),
+            ("POST", "/api/auth/pending-flow/token/grant"),
+        ] {
+            for t in [other(), DEFAULT_TENANT_ID] {
+                assert!(multi_tenant_route_allowed(&verb(m), p, t), "{m} {p}");
+            }
+        }
+    }
+
+    /// The WebDAV handlers ignore the destination's host, so a move from
+    /// tenant A to tenant B's hostname was carried out inside A and
+    /// reported as done. Nothing crossed over, but the client believed it
+    /// had.
+    #[test]
+    fn a_destination_on_another_host_is_not_this_server() {
+        let elsewhere = |method: &str, destination: Option<&str>| {
+            let mut req = Request::builder().method(method).uri("/webdav/x");
+            if let Some(d) = destination {
+                req = req.header("Destination", d);
+            }
+            destination_is_elsewhere(&req.body(Body::empty()).unwrap(), "a.example.test")
+        };
+        for d in [
+            "/webdav/y",
+            "webdav/y",
+            "/webdav/a://b/c",
+            "http://a.example.test/webdav/y",
+            "https://A.Example.TEST:8443/webdav/y",
+            "//a.example.test/webdav/y",
+            "http://user@a.example.test/webdav/y",
+        ] {
+            assert!(!elsewhere("MOVE", Some(d)), "{d}");
+        }
+        for d in [
+            "http://b.example.test/webdav/y",
+            "https://b.example.test:8443/webdav/y",
+            "//b.example.test/webdav/y",
+            "http://a.example.test@b.example.test/webdav/y",
+            "http://a.example.test.evil.test/webdav/y",
+            "http:///webdav/y",
+        ] {
+            assert!(elsewhere("MOVE", Some(d)), "{d}");
+            assert!(elsewhere("COPY", Some(d)), "{d}");
+            // The header means nothing on any other method.
+            assert!(!elsewhere("PUT", Some(d)), "{d}");
+        }
+        assert!(!elsewhere("MOVE", None));
     }
 
     /// M2 phase C: public links and drops are served for every tenant.
@@ -507,6 +696,33 @@ mod tests {
             .header(header::HOST, "A.Example.TEST:8086")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(request_hostname(&req).as_deref(), Some("a.example.test"));
+        assert_eq!(
+            request_host(&req),
+            Some((
+                "a.example.test".to_string(),
+                "a.example.test:8086".to_string()
+            ))
+        );
+    }
+
+    /// The authority goes into URLs sent back to clients, so it is the
+    /// registered hostname plus a numeric port and nothing the client
+    /// smuggled in beside it.
+    #[test]
+    fn the_authority_is_rebuilt_and_not_echoed() {
+        for (host, want) in [
+            ("a.example.test", "a.example.test"),
+            ("A.Example.TEST.", "a.example.test"),
+            ("user@a.example.test:8443", "a.example.test:8443"),
+            ("[::1]:8086", "[::1]:8086"),
+            ("[::1]", "[::1]"),
+        ] {
+            let req = Request::builder()
+                .uri("/")
+                .header(header::HOST, host)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(request_host(&req).unwrap().1, want, "{host}");
+        }
     }
 }

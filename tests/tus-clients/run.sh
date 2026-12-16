@@ -9,7 +9,9 @@
 # without knowing anything about OxiCloud beyond three metadata keys?
 #
 #   client           runtime     licence   what it does here
-#   tus-js-client 4  Node        MIT       chunked upload; abort after 2 chunks, resume by URL
+#   tus-js-client 4  Node        MIT       chunked upload; abort after 2 chunks, resume by URL;
+#                                          the same on a WebDAV folder URL with an app password,
+#                                          where `files.tus_support` sends clients
 #   tuspy 1          Python 3    MIT       chunked upload; stop after 2 chunks, resume by URL
 #
 # Every uploaded file is downloaded again and compared with the source
@@ -95,9 +97,20 @@ if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
   mkdir -p "$WORK/js" && cp "$HERE/js_client.mjs" "$WORK/js/"
   (cd "$WORK/js" && npm init -y >/dev/null 2>&1 && npm install --no-audit --no-fund tus-js-client@4 >"$WORK/npm.log" 2>&1) \
     || { tail -20 "$WORK/npm.log"; exit 1; }
-  (cd "$WORK/js" && node js_client.mjs "$ENDPOINT" "$TOKEN" "$FOLDER_ID" "$SRC") | tee "$WORK/js.out"
-  while read -r name id; do verify "$name" "$id"; done <"$WORK/js.out"
-  [[ "$(wc -l <"$WORK/js.out")" == 2 ]] || { echo "FAIL: tus-js-client did not finish both uploads"; exit 1; }
+  # $1 = endpoint, $2 = Authorization, $3 = folder id, empty for WebDAV
+  js_uploads() {
+    (cd "$WORK/js" && node js_client.mjs "$1" "$2" "$3" "$SRC") | tee "$WORK/js.out"
+    while read -r name id; do verify "$name" "$id"; done <"$WORK/js.out"
+    [[ "$(wc -l <"$WORK/js.out")" == 2 ]] || { echo "FAIL: tus-js-client did not finish both uploads"; exit 1; }
+  }
+  js_uploads "$ENDPOINT" "Bearer $TOKEN" "$FOLDER_ID"
+  echo "   on the WebDAV folder URL"
+  FOLDER_ID=$(curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
+    -d "{\"name\":\"tus-webdav\",\"parent_id\":\"$HOME_ID\"}" "$base_url/api/folders" | jq -r '.id')
+  APP=$(curl -sf -X POST -H "$AUTH" -H "Content-Type: application/json" \
+    -d '{"label":"tus clients"}' "$base_url/api/auth/app-passwords" | jq -r '.password')
+  js_uploads "$base_url/remote.php/dav/files/$username/tus-webdav/" \
+    "Basic $(printf '%s' "$username:$APP" | base64 -w0)" ""
   RAN+=("tus-js-client $(cd "$WORK/js" && node -p "require('tus-js-client/package.json').version") (node $(node --version))")
 else
   NOT_RUN+=("tus-js-client: node/npm not found")

@@ -1,12 +1,13 @@
 use axum::{
     body::Body,
-    http::{Request, StatusCode, header},
+    http::{HeaderMap, Request, StatusCode, header},
     response::Response,
 };
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::application::ports::file_ports::FileUploadUseCase;
+use crate::application::ports::file_ports::FileRetrievalUseCase;
+use crate::application::ports::resumable_upload_ports::StalePolicy;
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
 // Keeps the PROPFIND response well-formed if a chunk name or username
@@ -15,7 +16,12 @@ use crate::common::mime_detect::filename_from_path;
 // `&#39;`), so both now call the single escaper. The numeric form won —
 // see `escape_markup` for why.
 use crate::common::text::escape_markup as xml_escape;
+use crate::interfaces::api::handlers::tus_handler::is_tus;
+use crate::interfaces::api::handlers::webdav_handler::{
+    enforce_native_lock, put_target, store_put,
+};
 use crate::interfaces::errors::AppError;
+use crate::interfaces::nextcloud::tus_handler;
 use crate::interfaces::nextcloud::webdav_handler::with_nc_write_headers;
 use crate::interfaces::upload_ingest::{
     ingest_stream_to_cas, stream_body_to_path, stream_from_files,
@@ -120,6 +126,9 @@ pub async fn handle_nc_uploads(
     upload_id: String,
     rest: String, // chunk name or ".file" or empty
 ) -> Result<Response<Body>, AppError> {
+    if upload_id == tus_handler::TUS_SEGMENT && is_tus(req.headers()) {
+        return Ok(tus_handler::handle_upload(state, req, &session, &rest).await);
+    }
     let method = req.method().clone();
     match method.as_str() {
         "MKCOL" => handle_mkcol(state, &session, &upload_id).await,
@@ -347,7 +356,20 @@ async fn handle_put_chunk(
     // Retry detection (a re-PUT makes the running session counter stale)
     // rides on the open itself now — `created_fresh` from the `create_new`
     // probe replaces the extra per-chunk `stat` this path used to issue.
-    let streamed = stream_body_to_path(req.into_body(), &chunk_path, max_chunk, None).await?;
+    let streamed = match stream_body_to_path(req.into_body(), &chunk_path, max_chunk, None).await {
+        Ok(streamed) => streamed,
+        // A chunk for a session that was never opened, or is finished, is
+        // the client's mistake: it was reported as a server error.
+        Err(_)
+            if !nc
+                .chunked_uploads
+                .session_exists(&user.username, upload_id)
+                .await =>
+        {
+            return Err(AppError::not_found("Upload session not found"));
+        }
+        Err(e) => return Err(e),
+    };
     if !streamed.created_fresh {
         nc.chunked_uploads
             .forget_session_bytes(&user.username, upload_id);
@@ -360,6 +382,90 @@ async fn handle_put_chunk(
         .status(StatusCode::CREATED)
         .body(Body::empty())
         .unwrap())
+}
+
+/// Refuse to assemble a session that does not hold what the client says it
+/// sent.
+///
+/// The client states the size of the whole file in `OC-Total-Length`. It
+/// went unread, so a MOVE after a chunk that was refused or lost (507 on
+/// the last one, say) stored the chunks that had arrived, as the complete
+/// file, with a 201. NextCloud answers 400 here as well. The chunks stay:
+/// the client can send the missing one and MOVE again.
+///
+/// A client that does not send the header, or sends no number in it, is
+/// taken at its word, as NextCloud does, with one exception: a session
+/// without a single chunk does not replace a file that has content
+/// (`replaces_content`). Its only chunk was refused, and assembling nothing
+/// would empty the file.
+async fn require_all_chunks(
+    nc: &crate::common::di::NextcloudServices,
+    username: &str,
+    upload_id: &str,
+    headers: &HeaderMap,
+    replaces_content: bool,
+) -> Result<(), AppError> {
+    // From the disk, not the running counter: this is the last look before
+    // the bytes become a file.
+    let listing = nc
+        .chunked_uploads
+        .list_chunks(username, upload_id)
+        .await
+        .map_err(|e| AppError::internal_error(format!("Failed to list chunks: {}", e)))?;
+    let Some(listing) = listing else {
+        tracing::info!(
+            target: "audit",
+            event = "upload.assembly_rejected",
+            reason = "unknown_session",
+            upload_id,
+            "👮🏻‍♂️ chunked upload not assembled: no such upload session",
+        );
+        return Err(AppError::not_found("Upload session not found"));
+    };
+    let received: u64 = listing.chunks.iter().map(|c| c.size).sum();
+    let declared = declared_total(headers);
+    let Some((reason, message)) =
+        incomplete(listing.chunks.len(), received, declared, replaces_content)
+    else {
+        return Ok(());
+    };
+    tracing::info!(
+        target: "audit",
+        event = "upload.assembly_rejected",
+        reason,
+        upload_id,
+        declared,
+        received,
+        chunks = listing.chunks.len(),
+        "👮🏻‍♂️ chunked upload not assembled: {message}",
+    );
+    Err(AppError::bad_request(message))
+}
+
+/// Why these chunks are not a whole file, if they are not: the audit
+/// reason and the message.
+fn incomplete(
+    chunks: usize,
+    received: u64,
+    declared: Option<u64>,
+    replaces_content: bool,
+) -> Option<(&'static str, String)> {
+    match declared {
+        Some(declared) if declared != received => Some((
+            "size_mismatch",
+            format!("The chunks add up to {received} bytes, not the {declared} of OC-Total-Length"),
+        )),
+        None if chunks == 0 && replaces_content => Some((
+            "no_chunks",
+            "The upload session holds no chunks".to_string(),
+        )),
+        _ => None,
+    }
+}
+
+/// The size of the whole file, as the client states it.
+fn declared_total(headers: &HeaderMap) -> Option<u64> {
+    headers.get("oc-total-length")?.to_str().ok()?.parse().ok()
 }
 
 /// MOVE — assemble chunks into final file.
@@ -408,17 +514,6 @@ async fn handle_assemble(
     let dest_subpath = extract_files_subpath(&destination, &session.raw_username)
         .ok_or_else(|| AppError::bad_request("Invalid Destination URL"))?;
 
-    // Stream the chunk parts, in order, straight into the CDC chunk store —
-    // no assembled temp file is ever written. Chunking (FastCDC), BLAKE3
-    // hashing, dedup checks and MIME sniffing (magic bytes off the first
-    // part) all happen in that single read pass. The parts stay on disk
-    // until the session cleanup below, so a failed completion is retryable.
-    let chunk_paths = nc
-        .chunked_uploads
-        .ordered_chunk_paths(&user.username, upload_id)
-        .await
-        .map_err(|e| AppError::internal_error(format!("Failed to list chunks: {}", e)))?;
-
     let upload_service = &state.applications.file_upload_service;
 
     // Path-based lookups below scope by `drive_id`. The NC session's
@@ -437,6 +532,51 @@ async fn handle_assemble(
     let internal_path =
         crate::interfaces::nextcloud::webdav_handler::nc_to_internal_path(chroot, &dest_subpath)?;
 
+    // ── Preconditions on the destination ─────────────────────────────
+    // The client's `If-Match` names the destination's entity tag, and on a
+    // MOVE that header would mean the source, so the NextCloud desktop
+    // client sends it as `If: <destination> (["etag"])`. It went unread
+    // here: a large file somebody else had just changed was overwritten
+    // without a word, while the same save as a plain PUT got its 412.
+    // Same evaluation, same locks and same compare-and-write as that PUT.
+    let if_header = req.headers().get("If").and_then(|v| v.to_str().ok());
+    let existing = state
+        .applications
+        .file_retrieval_service
+        .get_file_by_path(&internal_path, drive_id)
+        .await
+        .ok();
+    require_all_chunks(
+        nc,
+        &user.username,
+        upload_id,
+        req.headers(),
+        existing.as_ref().is_some_and(|f| f.size > 0),
+    )
+    .await?;
+    if let Some(resp) = enforce_native_lock(
+        &state.webdav_lock_store,
+        drive_id,
+        if_header,
+        &internal_path,
+        existing.as_ref().map(|f| f.etag.as_str()),
+    ) {
+        return Ok(resp);
+    }
+    let Some(target) = put_target(None, if_header, existing.as_ref(), StalePolicy::Fail) else {
+        return Err(AppError::precondition_failed("If — ETag mismatch"));
+    };
+
+    // Stream the chunk parts, in order, straight into the CDC chunk store —
+    // no assembled temp file is ever written. Chunking (FastCDC), BLAKE3
+    // hashing, dedup checks and MIME sniffing (magic bytes off the first
+    // part) all happen in that single read pass. The parts stay on disk
+    // until the session cleanup below, so a failed completion is retryable.
+    let chunk_paths = nc
+        .chunked_uploads
+        .ordered_chunk_paths(&user.username, upload_id)
+        .await
+        .map_err(|e| AppError::internal_error(format!("Failed to list chunks: {}", e)))?;
     let filename = filename_from_path(&dest_subpath).to_string();
     let ingested = ingest_stream_to_cas(
         stream_from_files(chunk_paths),
@@ -467,22 +607,20 @@ async fn handle_assemble(
     // `AppError::from` so authz denials keep the graduated 403/404
     // shape instead of collapsing into 500.
     //
-    // No client-supplied ETag to enforce here (NC chunked MOVE has no
-    // If-Match semantics) — `expected_hash: None`, same as every other
-    // plain-write callsite; only PATCH's CAS passes `Some(&hash)`.
     // The service owns the reference from here on, errors included (#916).
-    let dto = upload_service
-        .update_file_streaming_with_perms(
-            &internal_path,
-            drive_id,
-            ingested.stored(),
-            &content_type,
-            oc_mtime,
-            user.id,
-            None,
-        )
-        .await
-        .map_err(AppError::from)?;
+    let (dto, _) = store_put(
+        upload_service,
+        target,
+        &internal_path,
+        drive_id,
+        ingested.stored(),
+        &content_type,
+        oc_mtime,
+        user.id,
+        &user.username,
+    )
+    .await
+    .map_err(AppError::from)?;
     // Cleanup session.
     let _ = nc.chunked_uploads.cleanup(&user.username, upload_id).await;
 
@@ -552,4 +690,41 @@ fn extract_files_subpath(dest: &str, username: &str) -> Option<String> {
     decoded
         .strip_prefix(prefix.trim_end_matches('/'))
         .map(|s| s.trim_start_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A MOVE after a refused chunk stored what had arrived as the whole
+    /// file: 20 of 41 bytes, or an empty file when nothing had.
+    #[test]
+    fn only_a_whole_file_is_assembled() {
+        let reason = |chunks, received, declared| {
+            incomplete(chunks, received, declared, true).map(|(r, _)| r)
+        };
+        assert_eq!(reason(2, 41, Some(41)), None);
+        assert_eq!(reason(1, 20, Some(41)), Some("size_mismatch"));
+        assert_eq!(reason(3, 60, Some(41)), Some("size_mismatch"));
+        assert_eq!(reason(0, 0, Some(41)), Some("size_mismatch"));
+        // No header: the chunks are the only evidence.
+        assert_eq!(reason(1, 20, None), None);
+        assert_eq!(reason(0, 0, None), Some("no_chunks"));
+        // An empty file that says so, and one that takes nothing away.
+        assert_eq!(reason(0, 0, Some(0)), None);
+        assert_eq!(incomplete(0, 0, None, false), None);
+    }
+
+    #[test]
+    fn a_total_that_is_not_a_number_is_no_total() {
+        let total = |v: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("OC-Total-Length", v.parse().unwrap());
+            declared_total(&headers)
+        };
+        assert_eq!(total("41"), Some(41));
+        assert_eq!(total("-1"), None);
+        assert_eq!(total("41 bytes"), None);
+        assert_eq!(declared_total(&HeaderMap::new()), None);
+    }
 }

@@ -325,17 +325,25 @@ HTTP 404
 
 # ── 5. Surfaces that are off in multi-tenant mode ─────────────
 
-PROPFIND {{base_url}}/webdav/
+# (WebDAV, the Nextcloud API and app passwords were in this list until M2
+# phase E; 70_webdav_and_nextcloud.hurl pins what they do now.)
+
+PROPFIND {{base_url}}/caldav/
 Host: {{a_host}}
 Authorization: Bearer {{a_token}}
 HTTP 404
 
-GET {{base_url}}/remote.php/dav/files/owner/
+PROPFIND {{base_url}}/carddav/
 Host: {{a_host}}
 Authorization: Bearer {{a_token}}
 HTTP 404
 
-GET {{base_url}}/status.php
+PROPFIND {{base_url}}/remote.php/dav/calendars/owner/
+Host: {{a_host}}
+Authorization: Bearer {{a_token}}
+HTTP 404
+
+GET {{base_url}}/.well-known/caldav
 Host: {{a_host}}
 HTTP 404
 
@@ -372,20 +380,14 @@ Content-Type: application/json
 { "item_id": "{{a_only_id}}", "item_type": "file" }
 HTTP 405
 
-POST {{base_url}}/api/auth/app-passwords
-Host: {{a_host}}
-Authorization: Bearer {{a_token}}
-Content-Type: application/json
-{ "label": "dav" }
-HTTP 404
-
 POST {{base_url}}/api/auth/register
 Host: {{a_host}}
 Content-Type: application/json
 { "username": "mallory", "password": "MalloryPassword1!", "email": "m@example.com" }
 HTTP 404
 
-# Basic (app-password) credentials are refused outright.
+# Basic auth is for app passwords only: the account's own password is not
+# one.
 GET {{base_url}}/api/folders
 Host: {{a_host}}
 [BasicAuth]

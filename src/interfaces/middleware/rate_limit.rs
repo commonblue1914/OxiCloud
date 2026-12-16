@@ -259,8 +259,15 @@ pub struct AuthFailureBackoff {
 ///
 /// Bounded and lossy on purpose — a cache key must not grow with a header
 /// a caller chooses the length of.
+///
+/// The tenant comes first. Without it, one company's broken client made the
+/// same client of another company behind the same address wait, and a 429
+/// that did not come told a stranger that such a client signs in elsewhere.
 fn backoff_key(ip: &str, user_agent: Option<&str>) -> String {
     const UA_KEY_LEN: usize = 96;
+    let tenant = crate::common::tenant_context::current()
+        .map(|t| t.to_string())
+        .unwrap_or_default();
     match user_agent {
         Some(ua) if !ua.is_empty() => {
             let mut cut = ua.len().min(UA_KEY_LEN);
@@ -269,9 +276,9 @@ fn backoff_key(ip: &str, user_agent: Option<&str>) -> String {
             while cut > 0 && !ua.is_char_boundary(cut) {
                 cut -= 1;
             }
-            format!("{ip}|{}", &ua[..cut])
+            format!("{tenant}|{ip}|{}", &ua[..cut])
         }
-        _ => format!("{ip}|-"),
+        _ => format!("{tenant}|{ip}|-"),
     }
 }
 
@@ -314,6 +321,28 @@ impl AuthFailureBackoff {
 #[cfg(test)]
 mod dav_backoff_tests {
     use super::*;
+
+    /// Two tenants behind one address: neither one's failures count against
+    /// the other, and neither one's success exempts the other.
+    #[tokio::test]
+    async fn one_tenant_s_failures_and_successes_stay_its_own() {
+        use crate::common::tenant_context::scope;
+        use crate::domain::entities::tenant::TenantId;
+
+        let (a, b) = (
+            TenantId(uuid::Uuid::new_v4()),
+            TenantId(uuid::Uuid::new_v4()),
+        );
+        let backoff = AuthFailureBackoff::new(1, 60, 100);
+        let check = || backoff.check("203.0.113.9", Some("mirall/3"));
+        assert!(scope(a, check()).await.is_none());
+        assert!(scope(a, check()).await.is_some(), "A is over its limit");
+        assert!(scope(b, check()).await.is_none(), "B has not failed yet");
+
+        scope(a, backoff.note_success("203.0.113.9", Some("mirall/3"))).await;
+        assert!(scope(a, check()).await.is_none());
+        assert!(scope(b, check()).await.is_some(), "A's success is not B's");
+    }
 
     /// **Legitimate traffic is never throttled**, which is why the
     /// exemption exists rather than a bare failure count.

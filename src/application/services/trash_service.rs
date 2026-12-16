@@ -874,6 +874,19 @@ impl TrashUseCase for TrashService {
 }
 
 impl TrashService {
+    /// Whether `trash_id` names an item in the current tenant's trash.
+    ///
+    /// `restore_item` and `delete_permanently` answer success for an item
+    /// that is not there, so a door that must tell its client the
+    /// difference (the NextCloud trashbin: 404) asks first. Says nothing
+    /// about the caller's rights on it, which those two check.
+    pub async fn item_exists(&self, trash_id: &str) -> Result<bool> {
+        let Ok(id) = Uuid::parse_str(trash_id) else {
+            return Ok(false);
+        };
+        Ok(self.trash_repository.get_trash_item(&id).await?.is_some())
+    }
+
     /// Drives where the caller has `Permission::Delete` (via any role
     /// bundle, direct or group-mediated). Shared by `empty_trash` and
     /// `empty_trash_for_drive`; lifting the lookup out of both methods

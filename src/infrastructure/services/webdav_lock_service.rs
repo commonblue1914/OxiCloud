@@ -7,8 +7,13 @@
 //! leave thousands of orphaned timers pinned in the runtime. Two caches are
 //! maintained:
 //!
-//! - `by_path`  : path → `LockEntry`  (source of truth; precise per-lock TTL)
-//! - `by_token` : token → path        (reverse index for UNLOCK / refresh)
+//! - `by_path`  : [`lock_key`] → `LockEntry`  (source of truth; precise per-lock TTL)
+//! - `by_token` : token → [`lock_key`]        (reverse index for UNLOCK / refresh)
+//!
+//! **Keys name the drive.** The store is process-wide, and a path inside a
+//! drive (`Personal/notes.txt`) is the same string for every user. Keyed by
+//! the path alone, one user's lock answered 423 to every other user with a
+//! file of that name, in multi-tenant mode across tenants.
 //!
 //! `by_path` carries the exact per-lock TTL via `Expiry`; `by_token` keeps a
 //! 24 h backstop TTL. A reverse-index entry that outlives its lock is
@@ -37,6 +42,37 @@ use crate::application::adapters::webdav_adapter::{LockInfo, LockScope};
 #[inline]
 fn ct_str_eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+/// The key a lock on `path` inside `drive_id` is stored under.
+///
+/// Drive ids are globally unique, so the drive also carries the tenant.
+/// The path is appended as is, so the parent walk in
+/// `webdav_handler::enforce_native_lock` can cut segments off the end.
+pub fn lock_key(drive_id: uuid::Uuid, path: &str) -> String {
+    format!("{drive_id}/{}", path.trim_start_matches('/'))
+}
+
+/// Why a lock refresh was refused. Audit detail only: the client gets the
+/// same 412 for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshDenied {
+    /// Expired, replaced, or never issued.
+    UnknownToken,
+    /// Held by another user.
+    NotLockOwner,
+    /// The request URL is not covered by the lock.
+    OtherResource,
+}
+
+impl RefreshDenied {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownToken => "unknown_token",
+            Self::NotLockOwner => "not_lock_owner",
+            Self::OtherResource => "other_resource",
+        }
+    }
 }
 
 /// Default lock timeout when the client does not specify one (RFC 4918 §10.7).
@@ -178,14 +214,33 @@ impl WebDavLockStore {
 
     /// Refresh an existing lock (extend its timeout).
     ///
-    /// Returns `Some(LockEntry)` with updated timeout, or `None` if the token
-    /// is unknown (expired or never existed).
-    pub fn refresh(&self, token: &str, new_timeout: Option<&str>) -> Option<LockEntry> {
-        let path = self.by_token.get(token)?;
-        let mut entry = self.by_path.get(&path)?;
+    /// `key` is the [`lock_key`] of the request URL and `caller` the user
+    /// asking: a lock is refreshed by its owner, through the resource it
+    /// locks or one it covers.
+    pub fn refresh(
+        &self,
+        token: &str,
+        key: &str,
+        caller: uuid::Uuid,
+        new_timeout: Option<&str>,
+    ) -> Result<LockEntry, RefreshDenied> {
+        let path = self
+            .by_token
+            .get(token)
+            .ok_or(RefreshDenied::UnknownToken)?;
+        let mut entry = self.by_path.get(&path).ok_or(RefreshDenied::UnknownToken)?;
 
         if !ct_str_eq(&entry.info.token, token) {
-            return None; // token mismatch — lock was replaced
+            return Err(RefreshDenied::UnknownToken); // lock was replaced
+        }
+        if entry.caller_user_id.is_some_and(|owner| owner != caller) {
+            return Err(RefreshDenied::NotLockOwner);
+        }
+        let below = key
+            .strip_prefix(path.as_str())
+            .is_some_and(|rest| path.ends_with('/') || rest.starts_with('/'));
+        if key != path && !(below && entry.info.depth.eq_ignore_ascii_case("infinity")) {
+            return Err(RefreshDenied::OtherResource);
         }
 
         let ttl = Self::parse_timeout(new_timeout.or(entry.info.timeout.as_deref()));
@@ -196,7 +251,7 @@ impl WebDavLockStore {
         self.by_path.insert(path.clone(), entry.clone());
         self.by_token.insert(token.to_owned(), path.clone());
 
-        Some(entry)
+        Ok(entry)
     }
 
     /// Release a lock by its token.
@@ -391,14 +446,76 @@ mod tests {
             )
             .expect("acquire");
 
+        let caller = uuid::Uuid::nil();
         let refreshed = store
-            .refresh("urn:token-1", Some("Second-120"))
+            .refresh("urn:token-1", "/a.txt", caller, Some("Second-120"))
             .expect("refresh");
         assert_eq!(refreshed.info.timeout.as_deref(), Some("Second-120"));
         // Still present and still addressable by token.
         assert!(store.get_by_token("urn:token-1").is_some());
 
-        // Refreshing an unknown token yields None.
-        assert!(store.refresh("urn:unknown", Some("Second-120")).is_none());
+        // Refreshing an unknown token is refused.
+        assert_eq!(
+            store
+                .refresh("urn:unknown", "/a.txt", caller, Some("Second-120"))
+                .unwrap_err(),
+            RefreshDenied::UnknownToken
+        );
+    }
+
+    /// Two users each have a `Personal/a.txt`. Keyed by the path alone, the
+    /// first one's lock answered 423 to the second, across tenants too.
+    #[test]
+    fn the_same_path_in_two_drives_is_two_locks() {
+        let store = WebDavLockStore::new(16);
+        let (one, two) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        store
+            .acquire(
+                &lock_key(one, "Personal/a.txt"),
+                lock_info("urn:one", None, LockScope::Exclusive),
+                Some(one),
+            )
+            .expect("first drive");
+        assert!(
+            store
+                .get_by_path(&lock_key(two, "Personal/a.txt"))
+                .is_none()
+        );
+        store
+            .acquire(
+                &lock_key(two, "Personal/a.txt"),
+                lock_info("urn:two", None, LockScope::Exclusive),
+                Some(two),
+            )
+            .expect("second drive");
+    }
+
+    /// A refresh used to ask for the token alone, so anyone who learned one
+    /// could keep another user's lock alive from any URL.
+    #[test]
+    fn a_lock_is_refreshed_by_its_owner_where_it_applies() {
+        let store = WebDavLockStore::new(16);
+        let (drive, owner) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        let mut info = lock_info("urn:dir", None, LockScope::Exclusive);
+        info.depth = "infinity".to_owned();
+        store
+            .acquire(&lock_key(drive, "Personal/dir"), info, Some(owner))
+            .expect("acquire");
+
+        let refresh = |path: &str, caller| {
+            store
+                .refresh("urn:dir", &lock_key(drive, path), caller, None)
+                .map(|e| e.info.token)
+        };
+        assert!(refresh("Personal/dir", owner).is_ok());
+        assert!(refresh("Personal/dir/inside.txt", owner).is_ok());
+        assert_eq!(
+            refresh("Personal/dir2", owner),
+            Err(RefreshDenied::OtherResource)
+        );
+        assert_eq!(
+            refresh("Personal/dir", uuid::Uuid::from_u128(3)),
+            Err(RefreshDenied::NotLockOwner)
+        );
     }
 }

@@ -1,5 +1,9 @@
-// tus-js-client against OxiCloud's /api/uploads/tus.
-//   node js_client.mjs <endpoint> <token> <folder_id> <source file>
+// tus-js-client against OxiCloud's tus doors.
+//   node js_client.mjs <endpoint> <authorization> <folder_id> <source file> [host]
+// <endpoint> is /api/uploads/tus, or a WebDAV folder
+// (/remote.php/dav/files/{user}/{folder}/), which names the folder itself:
+// pass an empty <folder_id> then. <authorization> is the whole header
+// value. [host] is sent as the Host header: which tenant is meant.
 // 1. a chunked upload start to finish;
 // 2. an upload aborted after two chunks and resumed from its URL by a
 //    NEW Upload object (what a client does after a restart).
@@ -7,8 +11,9 @@
 import fs from 'node:fs';
 import * as tus from 'tus-js-client';
 
-const [endpoint, token, folderId, source] = process.argv.slice(2);
-const headers = { Authorization: `Bearer ${token}` };
+const [endpoint, authorization, folderId, source, host] = process.argv.slice(2);
+const headers = { Authorization: authorization, ...(host && { Host: host }) };
+const place = folderId ? { folder_id: folderId } : {};
 const data = fs.readFileSync(source);
 const chunkSize = 256 * 1024;
 
@@ -27,7 +32,7 @@ function run(name, { uploadUrl = null, abortAfterChunks = 0 } = {}) {
       chunkSize,
       retryDelays: [0, 500],
       storeFingerprintForResuming: false,
-      metadata: { filename: name, filetype: 'application/octet-stream', folder_id: folderId },
+      metadata: { filename: name, filetype: 'application/octet-stream', ...place },
       onError: reject,
       onAfterResponse: (_req, res) => {
         if (res.getHeader('X-OxiCloud-File-Id')) last = res;

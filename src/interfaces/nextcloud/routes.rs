@@ -21,6 +21,7 @@ use crate::interfaces::nextcloud::session::SharedNcSession;
 use crate::interfaces::nextcloud::status_handler;
 use crate::interfaces::nextcloud::trashbin_handler;
 use crate::interfaces::nextcloud::uploads_handler;
+use crate::interfaces::nextcloud::versions_handler;
 use crate::interfaces::nextcloud::webdav_handler;
 
 /// Build Nextcloud routes with a pre-built `Arc<AppState>` for the middleware layer.
@@ -210,6 +211,11 @@ pub fn nextcloud_routes_with_state(state: Arc<AppState>) -> Router<Arc<AppState>
             "/remote.php/dav/trashbin/{user}",
             any(handle_dav_trashbin_root),
         )
+        // File history (docs/architecture/file-versions.md)
+        .route(
+            "/remote.php/dav/versions/{user}/{*subpath}",
+            any(handle_dav_versions),
+        )
         .route("/remote.php/webdav/{*subpath}", any(handle_legacy_webdav))
         .route("/remote.php/webdav/", any(handle_legacy_webdav_root))
         .route("/remote.php/webdav", any(handle_legacy_webdav_root))
@@ -353,6 +359,18 @@ async fn handle_dav_trashbin_root(
     req: Request<Body>,
 ) -> Result<Response, Response> {
     trashbin_handler::handle_nc_trashbin(state, req, session, String::new())
+        .await
+        .map_err(|e| e.into_response())
+}
+
+async fn handle_dav_versions(
+    State(state): State<Arc<AppState>>,
+    Path((_url_user, subpath)): Path<(String, String)>,
+    session: SharedNcSession,
+    req: Request<Body>,
+) -> Result<Response, Response> {
+    reject_encoded_separators(req.uri())?;
+    versions_handler::handle_nc_versions(state, req, session, subpath)
         .await
         .map_err(|e| e.into_response())
 }

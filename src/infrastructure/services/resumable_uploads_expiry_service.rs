@@ -30,6 +30,12 @@
 //! [`ORPHAN_GRACE`]. A directory is only ever created after its row, so a
 //! directory without a row is never an upload about to exist.
 //!
+//! ## NextCloud chunk sessions
+//!
+//! The other kind of unfinished upload is a directory and nothing else:
+//! there is no row to expire. One nobody has written to for a day goes in
+//! the same run (`NextcloudChunkedUploadService::remove_idle_sessions`).
+//!
 //! Design: `docs/architecture/resumable-uploads.md`.
 
 use async_trait::async_trait;
@@ -42,6 +48,9 @@ use crate::infrastructure::repositories::pg::resumable_upload_pg_repository::Res
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus,
+};
+use crate::infrastructure::services::nextcloud_chunked_upload_service::{
+    NextcloudChunkedUploadService, SESSION_IDLE_LIMIT,
 };
 use crate::infrastructure::services::resumable_upload_parts::ResumablePartStore;
 
@@ -66,6 +75,8 @@ pub struct SweepReport {
     pub expired_removed: u64,
     /// Row-less directories removed.
     pub orphans_removed: u64,
+    /// Abandoned NextCloud chunk sessions removed.
+    pub chunk_sessions_removed: u64,
     /// Uploads or directories whose bytes could not be removed.
     pub failed: u64,
     /// The last upload id before the first failure: where a resumed run
@@ -80,6 +91,7 @@ pub struct SweepReport {
 pub struct ResumableUploadsExpiry {
     repo: Arc<ResumableUploadPgRepository>,
     parts: Arc<ResumablePartStore>,
+    chunk_sessions: Option<Arc<NextcloudChunkedUploadService>>,
     orphan_grace: Duration,
 }
 
@@ -88,8 +100,15 @@ impl ResumableUploadsExpiry {
         Self {
             repo,
             parts,
+            chunk_sessions: None,
             orphan_grace: ORPHAN_GRACE,
         }
+    }
+
+    /// Also remove abandoned NextCloud chunk sessions.
+    pub fn with_chunk_sessions(mut self, sessions: Arc<NextcloudChunkedUploadService>) -> Self {
+        self.chunk_sessions = Some(sessions);
+        self
     }
 
     /// Tests only: judge orphans by another age.
@@ -184,6 +203,15 @@ impl ResumableUploadsExpiry {
             }
         }
         self.sweep_orphans(&mut report).await?;
+        if let Some(sessions) = &self.chunk_sessions {
+            let idle = sessions
+                .remove_idle_sessions(SESSION_IDLE_LIMIT)
+                .await
+                .map_err(|e| format!("list chunk sessions: {e}"))?;
+            report.chunk_sessions_removed = idle.removed;
+            report.failed += idle.failed;
+            report.first_error = report.first_error.or(idle.first_error);
+        }
         Ok(report)
     }
 
@@ -253,7 +281,7 @@ impl ResumableUploadsExpiry {
                 detail: format!(
                     "{} upload(s) could not be cleaned up and were kept ({} removed). First: {}",
                     report.failed,
-                    report.expired_removed + report.orphans_removed,
+                    report.expired_removed + report.orphans_removed + report.chunk_sessions_removed,
                     report.first_error.unwrap_or_default(),
                 ),
             };
@@ -261,6 +289,7 @@ impl ResumableUploadsExpiry {
         RunOutcome::completed_with(serde_json::json!({
             "expired_removed": report.expired_removed,
             "orphans_removed": report.orphans_removed,
+            "chunk_sessions_removed": report.chunk_sessions_removed,
         }))
     }
 }
@@ -273,8 +302,9 @@ impl RecoverableJobHandler for ResumableUploadsExpiry {
 
     fn description(&self) -> &'static str {
         "Removes resumable (tus) uploads that passed their expiry without being \
-         finished, together with their partially uploaded bytes, and upload \
-         directories that no upload accounts for. Nothing a user has stored is \
+         finished, together with their partially uploaded bytes, upload \
+         directories that no upload accounts for, and Nextcloud chunked uploads \
+         nobody has continued for a day. Nothing a user has stored is \
          touched: an unfinished upload is not a file yet. If some bytes cannot be \
          removed the upload is kept and the run pauses with the reason \
          `partial_bytes_unlink_failed` instead of reporting success."

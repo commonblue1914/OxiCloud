@@ -1,8 +1,7 @@
 # Multi-tenant fork — M2 plan and results (file platform)
 
-Status: phases A, B and C merged (fork `main` 29f39c35). Phase D built on
-branch `claude/project-thread-dg1wv6` (working tree, uncommitted),
-awaiting review. Phase E not started.
+Status: phases A to D merged (fork `main` 05bc7ed0). Phase E built on
+branch `claude/project-thread-dg1wv6`, awaiting review.
 Inputs: [`multi-tenant-m1-results.md`](multi-tenant-m1-results.md),
 [`../architecture/multi-tenancy.md`](../architecture/multi-tenancy.md).
 
@@ -360,6 +359,169 @@ Follow-ups from this amendment:
 - **The delta and multipart doors** could hand large files to tus on
   the server side instead of refusing above 10 GB.
 
+### Phase E decisions
+
+Brief: serve WebDAV and the Nextcloud surface per tenant; match
+OpenCloud 9.1.1 where a default is a choice, unless unsafe. The OpenCloud
+values are the ones named in the brief or read from its documentation in
+phase D; no OpenCloud server was run. Design:
+[`../architecture/multi-tenancy.md` § WebDAV and Nextcloud clients](../architecture/multi-tenancy.md#webdav-and-nextcloud-clients-m2-phase-e).
+
+| Choice | Value here | OpenCloud | |
+|---|---|---|---|
+| tus advertised in the capabilities | `version` and `resumable` `1.0.0`, `max_chunk_size` 10000000, `http_method_override` empty | same | Same |
+| tus `extension` list | the five OxiCloud offers | its own list | **Different on purpose:** the list has to be true |
+| Where clients `POST` tus uploads | the WebDAV folder URL (`/remote.php/dav/files/...`) | the WebDAV folder URL | Same idea; `/dav/spaces/...` is not served |
+| File versions over the sync API | on (`files.versioning: true`) | on | Same |
+| Version URLs | Nextcloud's `/remote.php/dav/versions/...` | `/remote.php/dav/meta/{id}/v` | **Different:** the brief asked for Nextcloud's |
+| Stale `If-Match` | 412; a conflicted copy only when asked for | 412 | Same |
+| Largest single PUT | no cap (phase D) | no cap | Same |
+| WebDAV in multi-tenant mode | on | on | Same |
+| Nextcloud API | off until `OXICLOUD_ENABLE_NEXTCLOUD=true`, as in single-tenant mode | not a separate switch | **Different:** the existing default was not changed |
+| CalDAV and CardDAV in multi-tenant mode | off | served by a separate component (Radicale) | Off, see below |
+
+- **The allowlist names leaves, not prefixes.** `/remote.php`, `/ocs` and
+  `/index.php` stay closed; the paths the file clients use are opened one
+  by one. A route added later is refused until somebody lists it.
+- **CalDAV, CardDAV and calendars stay off.** The rows are tenant-scoped,
+  the doors were not reviewed: well-known discovery, principal URLs,
+  shared calendars and sync collections each need it. Not trivially
+  contained.
+- **An upload's preconditions are one compare-and-write** on native PUT,
+  Nextcloud PUT, Nextcloud chunked MOVE and tus, through one function
+  (`store_put`), with the full content hash. Rejected: a lock around
+  check and write (a second process would not see it).
+- **Quota gates moved into the service.** The DAV handlers asked for the
+  user's quota only, and the chunked MOVE for none. Rejected: adding the
+  missing checks to each handler.
+- **Locks are keyed by drive and path.** Rejected: by tenant and path,
+  which would have left two users of one tenant blocking each other.
+- **One upstream fix was taken, and nothing else:** AtalayaLabs/OxiCloud
+  `1530f50d8e60a631b4a14a7b16d68928732c7d05`, "fix(nextcloud): assemble
+  chunked uploads in numeric chunk order" (upstream PR 1010, issue 907),
+  author Manoj Kumar, 2026-12-11. Applied unchanged. The other assembly
+  paths do not sort names: `/api/uploads` sorts integer indices, tus
+  reads its parts in database order.
+
+## Phase E results
+
+Built on `05bc7ed0` (fork `main`, phases A to D).
+
+| Requirement | Result | Evidence |
+|---|---|---|
+| WebDAV (`/webdav`, drive-root) and the Nextcloud surface served per tenant; the rest still refused | Pass | `tests/multitenant/70_webdav_and_nextcloud.hurl` (124 requests), `71_webdav_drive_root.hurl` (12, after a restart); `10_two_tenants.hurl` section 5 (CalDAV, CardDAV, Nextcloud calendars, well-known still 404); unit tests of the allowlist in `middleware/tenant.rs` |
+| App passwords and Basic auth per tenant | Pass | `70_*` section 2: A's password refused on B on every door right after it was cached on A, same 401 as an unknown one; audit `credential_of_other_tenant`; `multi_tenant_db_isolation.rs` step 11 |
+| Login Flow v2 per tenant | Pass | `70_*` section 5: describe, options, grant, deny and poll on B are 404 or have no effect, the flow still completes on A, the minted password works on A only; URLs carry the request's hostname |
+| Foreign file ids, version names, trash ids, drive markers, upload ids and sessions answer like unknown ones | Pass | `70_*` section 4 compares the bodies; `run.sh` finds each audit reason |
+| Refusals audited | Pass | `run.sh` looks for 19 audit patterns after step 70; no part of an unmatched password and no poll token in the log |
+| Nextcloud versions endpoint | Pass | `tests/api/nc_file_versions.hurl` (list, GET, HEAD, restore by MOVE and COPY, two versions in one second, read-only credential, lock, other user); `70_*` section 4 across tenants |
+| Capabilities: tus keys, existing keys kept | Pass | `tests/api/nc_status_capabilities.hurl`; `70_*` section 1 per tenant |
+| tus on the WebDAV path | Pass | `tests/api/nc_webdav_write_rules.hurl` section 6; `70_*` section 4; unmodified `tus-js-client` 4.3.1 on both tenants' hostnames (two uploads each, one interrupted and resumed: byte-identical; each tenant's app password 401 on the other) |
+| `If-Match` compare-and-write in one statement | Pass | `tests/api/webdav_if_match_race_check.sh`: a save lands while a conditional PUT is half sent, the slow one gets 412, on both WebDAV doors; integration test `of_simultaneous_conditional_saves_exactly_one_lands` (10 rounds of 6 savers) |
+| Quotas on these doors, tenant quota included | Pass | `70_*` section 7 (tenant L: `quota-available-bytes` and OCS `free` 40, a 41-byte PUT 507 on three doors); `nc_webdav_write_rules.hurl` section 4 (shared drive's own cap) |
+| Chunked uploads: numeric order, staged per tenant | Pass | `70_*` section 3 and `nc_webdav_write_rules.hurl` section 1 (chunks 1 to 11 without leading zeros, compared byte for byte); directory checks in `run.sh` |
+| CalDAV, CardDAV, calendars | Off, by decision | Phase E decisions above |
+
+### Regression run (2026-12-16, NexusNode01, Docker Desktop + WSL)
+
+All on the final code, after the review fixes.
+
+| Suite | Result | Baseline (phase D, same machine) |
+|---|---|---|
+| `just check` (fmt, clippy `-D warnings`) | clean | clean |
+| `just test` (unit) | 1,791 passed, 3 ignored | 1,771 passed |
+| `just test-integration` | lib 1,945 passed, 3 ignored; `multi_tenant_db_isolation` passed (three runs; one before them failed, see below) | lib 1,924 passed |
+| `just api-test` (`WOPI_MOCK_PORT=19100`) | main batch 171 of 171 files, 4,248 requests; every later phase passed; storage cleanup: every consistency job clean; litmus not installed, skipped | 169 files, 4,134 requests |
+| `tests/multitenant/run.sh` | PASS: 15 Hurl runs, 480 requests, every DB, disk and log check | PASS, 338 requests |
+| Frontend (`npm run check`, `npm run test:unit`) | clean; 1,180 passed, 2 skipped | same |
+| OpenAPI | regenerated (`OXICLOUD_VERSION=0.10.1`): spec and TS SDK unchanged; "macro and policy agree on every operation" | regenerated |
+| `tests/tus-clients/run.sh` | PARTIAL: `tus-js-client` 4.3.1 passed, also on the WebDAV folder URL; tuspy not run (it would have to be downloaded again) | both clients passed |
+
+An earlier full API run failed 2 of 171 files: the first version of the
+"no chunks" rule refused an empty upload that creates a new file, which
+`nc_multidrive_move_regression.hurl` and `nc_webdav_client_mtime.hurl`
+pin as allowed. The rule was narrowed; those files are unchanged.
+
+One integration run failed 4 tests of `subject_group_pg_repository`, code
+this phase does not touch: they borrow whichever user `auth.users` returns
+first, and another test deleted that user in between
+(`subject_group_members_added_by_fkey`). See the follow-ups.
+
+Found and fixed while building, each pinned by the test named:
+
+- **A chunked upload with a missing chunk was stored as complete.** When
+  a chunk was refused (507 on a full quota, for one) the final MOVE
+  assembled what had arrived and answered 201: a truncated file, or an
+  empty one in place of the old content. The client's `OC-Total-Length`
+  is now compared (400; audit `upload.assembly_rejected`), as Nextcloud
+  does. Without the header the client is still taken at its word, except
+  that a session without chunks does not empty a file that has content.
+  Affected single-tenant installs too. (`nc_webdav_write_rules.hurl`,
+  `70_*` section 7, unit test `only_a_whole_file_is_assembled`)
+- **A chunked MOVE ignored `If:` and WebDAV locks**, so a large file
+  somebody had just changed was overwritten without a word, while the
+  same save as a small PUT got its 412. (`nc_webdav_write_rules.hurl`
+  section 3)
+- **WebDAV locks were keyed by path alone**: two users with a file at the
+  same path locked each other out. (`the_same_path_in_two_drives_is_two_locks`)
+- **A lock could be refreshed by anyone who knew its token**, from any
+  URL. (`a_lock_is_refreshed_by_its_owner_where_it_applies`)
+- **A shared drive's own quota did not hold** over WebDAV, and the
+  chunked MOVE checked no quota. (`nc_webdav_write_rules.hurl` section 4)
+- **Restoring a trash item that is not there answered 201**, deleting one
+  204. Now 404. (`nc_webdav_write_rules.hurl` section 5)
+- **`files.versioning` was a hardcoded `false`**, so no client offered
+  file history. (`nc_status_capabilities.hurl`)
+- **A COPY or MOVE to another hostname was carried out on this one.** In
+  multi-tenant mode that is now 502. (`70_*` section 5)
+- **Chunks and MOVE for an unknown upload session were a 500.** Now 404.
+  (`nc_webdav_write_rules.hurl` section 1)
+
+A second, read-only review of the finished change found no way from one
+tenant to another, and these, all fixed here:
+
+- **A tus upload to a WebDAV folder ignored `If-None-Match: *`** and
+  replaced the file. (`nc_webdav_write_rules.hurl` section 6)
+- **A lock taken while such an upload was open did not hold** against its
+  last `PATCH`. (same section)
+- **Abandoned Nextcloud chunk sessions were never removed**: any tenant's
+  user could fill the disk all tenants share. Removed after 24 idle hours
+  by the existing expiry job. (`72_chunk_session_expiry.hurl`, unit test
+  `only_this_tenant_s_abandoned_sessions_are_removed`)
+- **The back-off of failing clients was shared between tenants** behind
+  one address. (`one_tenant_s_failures_and_successes_stay_its_own`)
+- **Log lines:** the poll token of a pairing was logged with the request
+  body, its login URL at INFO; a refusal for another user's URL, an
+  unreadable credential and a full user or drive quota left no audit
+  line. (log checks in `run.sh`)
+
+### Phase E follow-ups
+
+- **Desktop client and rclone were not run.** Neither is installed on the
+  test machine, and the image of `tests/nextcloudcmd` has to be
+  downloaded and built first. The repository's own suite for it exists;
+  it does not know tenants yet.
+- **CalDAV, CardDAV and calendars** in multi-tenant mode.
+- **DELETE and MOVE on the Nextcloud door do not enforce WebDAV locks**;
+  the native `/webdav` door does. Pre-existing.
+- **`If-None-Match: *` on a PUT is check-then-write**: two clients
+  creating the same file at once can both pass it. The second write is an
+  overwrite and the first content is kept as a version.
+- **Unfinished Nextcloud chunk sessions have no size budget.** Each is
+  held to the quotas by itself, several at once are not added up. The tus
+  door has such budgets (off by default, as in OpenCloud).
+- **tus on the native `/webdav` URLs**, and OpenCloud's `/dav/spaces/...`
+  and `meta/{id}/v` URLs.
+- **Version labels and deletion over the Nextcloud API** (405 today, REST
+  has deletion).
+- **Mails with a link** (login help, magic links) use the instance's base
+  URL, not the tenant's hostname.
+- **The subject-group integration tests can fail by chance**: their
+  `ensure_admin` takes any row of `auth.users`, which may be another
+  running test's. They should create their own user.
+- **WOPI `PutFile` reports a full quota as 500**, and the REST trash
+  answers success for an id that is not there.
+
 ## Phase D results
 
 Built on `29f39c35` (fork `main`, phases A to C).
@@ -422,16 +584,14 @@ Found and fixed while building, each pinned by the test named:
   by-hash and delta/commit do not check for a mount root either. Not
   changed here (pre-existing, outside this phase); it should get the
   same refusal or a provider stream.
-- **WebDAV `If-Match` is check-then-write** (pre-existing). The REST and
-  tus doors compare and write in one statement; the WebDAV doors could
-  use the same call.
+- **WebDAV `If-Match` is check-then-write** (pre-existing). Done in
+  phase E: every WebDAV door compares and writes in one statement.
 - **The per-user budget caps a single upload.** Raising
   `OXICLOUD_MAX_UPLOAD_SIZE` above 20 GiB needs the budget raised too;
   the server does not warn at start.
 - **10,000 requests per upload**, not configurable.
 - **WebDAV and the Nextcloud surface are still off in multi-tenant
-  mode** (phase E), so the WebDAV conflict option is single-tenant for
-  now.
+  mode.** Done in phase E.
 
 ## Phase C results
 

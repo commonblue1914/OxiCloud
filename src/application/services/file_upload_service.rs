@@ -450,10 +450,7 @@ impl FileUploadService {
         let old_size = file.size();
         let growth = blob.size.saturating_sub(old_size);
         if growth > 0
-            && let Some(quota) = self
-                .storage_usage_service
-                .as_ref()
-                .or_else(|| self.instant_upload.as_ref().map(|d| &d.quota))
+            && let Some(quota) = self.quota_service()
         {
             if let Err(e) = quota.check_storage_quota(caller_id, growth).await {
                 self.file_write.release_uncommitted_blob(&blob.hash).await;
@@ -518,6 +515,13 @@ impl FileUploadService {
     }
 
     // ── private helpers ──────────────────────────────────────────
+
+    /// The quota service, whichever dependency set wired it.
+    fn quota_service(&self) -> Option<&Arc<StorageUsageService>> {
+        self.storage_usage_service
+            .as_ref()
+            .or_else(|| self.instant_upload.as_ref().map(|d| &d.quota))
+    }
 
     /// Bump the owner's cached storage usage after a successful upload.
     ///
@@ -1027,10 +1031,7 @@ impl FileUploadService {
         {
             return refuse("no_create_permission_on_folder").await;
         }
-        if let Some(quota) = self
-            .storage_usage_service
-            .as_ref()
-            .or_else(|| self.instant_upload.as_ref().map(|d| &d.quota))
+        if let Some(quota) = self.quota_service()
             && quota
                 .check_upload_quotas_by_folder(caller_id, folder_uuid, size)
                 .await
@@ -1268,6 +1269,14 @@ impl FileUploadUseCase for FileUploadService {
     /// member and cross-tenant PUT. See
     /// `docs/plan/authz_audit/nextcloud.md` and the sibling native
     /// `/webdav/*` handler.
+    ///
+    /// Quota (M2 phase E): the bytes the write adds (the growth of an
+    /// overwrite, the whole size of a new file) must fit the user
+    /// envelope, the drive cap and the tenant quota, or the answer is
+    /// `QuotaExceeded` (507). Checked here rather than in the handlers:
+    /// they asked for the user envelope alone, so a shared drive's own
+    /// cap did not hold over WebDAV, and the NextCloud chunked MOVE
+    /// checked nothing at all.
     #[allow(clippy::too_many_arguments)]
     async fn update_file_streaming_with_perms(
         &self,
@@ -1291,6 +1300,20 @@ impl FileUploadUseCase for FileUploadService {
                 return Err(e);
             }
         };
+
+        let additional = match &target {
+            StreamingTarget::Overwrite(file) => blob.size.saturating_sub(file.size()),
+            StreamingTarget::Create { .. } => blob.size,
+        };
+        if additional > 0
+            && let Some(quota) = self.quota_service()
+            && let Err(e) = quota
+                .check_upload_quotas(caller_id, drive_id, additional)
+                .await
+        {
+            self.file_write.release_uncommitted_blob(&blob.hash).await;
+            return Err(e);
+        }
 
         let (parent_id, filename) = match target {
             StreamingTarget::Overwrite(file) => {

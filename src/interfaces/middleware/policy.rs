@@ -480,6 +480,16 @@ mod tests {
             resolve("PUT", "/remote.php/dav/uploads/{user}/{upload_id}"),
             Some(Op::Dav(Scope::Files, Access::ReadWrite)),
         );
+        // So is a file's history: reading it is a read, restoring is a
+        // write, and a `files:ro` app password must not do the second.
+        assert_eq!(
+            resolve("PROPFIND", "/remote.php/dav/versions/{user}/{*subpath}"),
+            Some(Op::Dav(Scope::Files, Access::ReadOnly)),
+        );
+        assert_eq!(
+            resolve("MOVE", "/remote.php/dav/versions/{user}/{*subpath}"),
+            Some(Op::Dav(Scope::Files, Access::ReadWrite)),
+        );
 
         // And the one that must NOT be files: avatars resolve to a plain
         // REST op, because they are SCOPELESS rather than an area.

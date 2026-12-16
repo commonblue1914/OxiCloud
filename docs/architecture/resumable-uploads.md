@@ -164,6 +164,38 @@ moment does not leave the upload half-finished.
 
 `Upload-Length: 0` is complete when created.
 
+## tus on the WebDAV path
+
+M2 phase E, `interfaces/nextcloud/tus_handler.rs`. The capabilities
+document tells clients that tus is available, and a client of the
+ownCloud and OpenCloud family then `POST`s its uploads to the WebDAV
+folder it is syncing. Advertising without answering there would have
+broken those clients, so the two came together. Nextcloud's own clients
+ignore the key and keep using their chunked protocol.
+
+| Request | Meaning |
+|---|---|
+| `POST /remote.php/dav/files/{user}/{folder}/` with `Tus-Resumable` | create an upload in that folder |
+| `HEAD`, `PATCH`, `DELETE /remote.php/dav/uploads/{user}/tus/{id}` | the upload itself (the `Location` of the `POST`) |
+
+It is the door described on this page under another address: same store,
+limits, quotas, completion and access rules. The differences follow from
+the URL:
+
+- The URL names the folder. `folder_id` and `file_id` in
+  `Upload-Metadata` are refused (400).
+- WebDAV's preconditions hold as they do for a `PUT`: `If-Match` and
+  `If` take the WebDAV ETag (412), `If-None-Match: *` asks for a free name
+  (412), and a lock on the target refuses the creation without its token
+  (423). A matched `If-Match` becomes the upload's base hash, compared
+  again in the statement that writes.
+- The lock is looked at again on every `PATCH`, because an upload can be
+  open for a day. A refused `PATCH` (423) stores nothing: the same request
+  succeeds once the lock is gone.
+- The completing response carries `OC-FileId` as `PROPFIND` reports it
+  (`oc:id`) and `OC-ETag`.
+- A `POST` without `Tus-Resumable` is 405, as before.
+
 ## Access
 
 | Caller | Result |
@@ -314,7 +346,9 @@ clear them at once ([Administrators](#administrators)).
 The `resumable_uploads_expiry` job (every 15 minutes, per tenant) then
 removes the bytes and the row of each expired upload, in that order, so
 a failure can never leave bytes that no row points at. It also removes
-upload directories older than one hour that no row accounts for.
+upload directories older than one hour that no row accounts for, and
+Nextcloud chunk sessions nobody has written to for 24 hours (they have no
+row; a client that gives up sends no `DELETE`).
 
 If bytes cannot be removed, the row is **kept** and the run ends
 *paused* with the reason `partial_bytes_unlink_failed` and a cursor
@@ -425,8 +459,8 @@ from the documentation, not measured against a running OpenCloud.
 | Metadata keys | `filename`, `mtime` (Unix seconds), `checksum`, and a target directory | `filename`, `mtime` (Unix seconds), `checksum`; the target is `folder_id` or `file_id` | Same keys for name, time and checksum. **Different** target: an id, not a path |
 | Headers on completion | `OC-FileId`, `ETag` | `OC-FileId`, `ETag`, and the `X-OxiCloud-*` headers | Same |
 | Piece size | clients send 10 MB pieces (`max_chunk_size` 10000000) | any size; the web app sends 10 MB | Same in practice |
-| Telling clients about tus | capabilities document (`files.tus_support`) | not advertised | **Different, for now**: phase E (client-compatible surface) |
-| Endpoint | the WebDAV file URL | `/api/uploads/tus` | **Different.** An OpenCloud client cannot be pointed at OxiCloud by this alone; that is phase E |
+| Telling clients about tus | capabilities document (`files.tus_support`: `version` and `resumable` 1.0.0, `extension`, `max_chunk_size` 10000000, `http_method_override` empty) | the same keys and values; `extension` lists what OxiCloud offers (`creation,creation-with-upload,expiration,termination,checksum`) | Same |
+| Endpoint | a `POST` to the WebDAV folder URL | the same on `/remote.php/dav/files/{user}/…`, and `/api/uploads/tus` | Same; OpenCloud's `/dav/spaces/…` URLs are not served |
 
 ## Large files and video
 
@@ -621,16 +655,12 @@ pieces passes, a single WebDAV PUT of a video does not.
   means with several instances.
 - **100,000 requests per upload**: 1 TB at 10 MB pieces. See
   [Limits and quotas](#limits-and-quotas).
-- **Capabilities are not advertised yet.** OpenCloud tells its clients
-  about tus through the capabilities document (`files.tus_support`,
-  `max_chunk_size` 10,000,000). That belongs to the client-compatible
-  surface of phase E; until then a client has to be pointed at
-  `/api/uploads/tus`.
-- **WebDAV `If-Match` is check-then-write**, as before this phase: two
-  WebDAV writers holding the same ETag can both pass the check a moment
-  apart. Neither loses data (the first write's content is kept as a
-  version when versions are on), but the second is not told. The REST
-  and tus doors do not have this window.
+- **tus is not offered on the native `/webdav` URLs**, only on the
+  NextCloud ones ([below the protocol](#tus-on-the-webdav-path)):
+  OpenCloud's clients look for it there.
+- **A WebDAV lock is checked when a tus upload is created**, not again
+  when it completes. A lock taken in between does not stop the
+  completion; `If-Match` does, and the replaced content is a version.
 - **External mounts.** A tus upload aimed at an external mount is
   refused when created (400; audit `tus.create_rejected`, reason
   `external_mount_target`): only the direct upload door streams to a
@@ -638,9 +668,6 @@ pieces passes, a single WebDAV PUT of a video does not.
 - **Web app: files of 100 MiB and more only.** The browser uploader
   sends those through tus (`frontend/src/lib/api/endpoints/tusUpload.ts`)
   and smaller ones through the delta or multipart path as before.
-- **WebDAV, CalDAV and the Nextcloud surface are still off in
-  multi-tenant mode** (phase E), so the WebDAV rows of the table above
-  apply to single-tenant installs.
 
 ## Tests
 

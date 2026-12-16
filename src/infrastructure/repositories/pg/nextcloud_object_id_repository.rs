@@ -83,6 +83,32 @@ impl NextcloudObjectIdRepository {
         Ok(map)
     }
 
+    /// The tenant of a numeric id, for the audit log only: the caller runs
+    /// it in `tenant_context::platform_scope`, where row-level security
+    /// shows every tenant.
+    pub async fn tenant_of_nc_id(&self, nc_id: i64) -> Result<Option<Uuid>> {
+        sqlx::query_scalar("SELECT tenant_id FROM storage.nextcloud_object_ids WHERE id = $1")
+            .bind(nc_id)
+            .fetch_optional(&*self.pool)
+            .await
+            .map_err(|e| DomainError::internal_error("NextcloudFileId", format!("tenant: {e}")))
+    }
+
+    /// The tenant of a file or folder id, for the audit log only. Same
+    /// rule as [`Self::tenant_of_nc_id`].
+    pub async fn tenant_of_object(&self, object_id: Uuid) -> Result<Option<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT tenant_id FROM storage.folders WHERE id = $1
+             UNION ALL
+             SELECT tenant_id FROM storage.files WHERE id = $1
+             LIMIT 1",
+        )
+        .bind(object_id)
+        .fetch_optional(&*self.pool)
+        .await
+        .map_err(|e| DomainError::internal_error("NextcloudFileId", format!("tenant: {e}")))
+    }
+
     /// Get the OxiCloud object ID from a Nextcloud numeric ID.
     pub async fn get_object_id(&self, nc_id: i64, object_type: &str) -> Result<String> {
         let row = sqlx::query(

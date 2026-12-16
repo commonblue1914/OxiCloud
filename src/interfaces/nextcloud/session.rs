@@ -84,6 +84,7 @@ impl NcSession {
 /// - `/remote.php/dav/files/{user}/{*subpath}`
 /// - `/remote.php/dav/uploads/{user}/{upload_id}[/{*rest}]`
 /// - `/remote.php/dav/trashbin/{user}[/{*subpath}]`
+/// - `/remote.php/dav/versions/{user}/{*subpath}`
 ///
 /// Returns `None` for anything that doesn't follow this shape (notably
 /// the OCS surfaces, where there is no `{user}` segment to compare).
@@ -171,6 +172,14 @@ impl<S: Send + Sync> FromRequestParts<S> for SharedNcSession {
         if let Some(url_user) = extract_url_user(parts.uri.path())
             && url_user.as_ref() != session.raw_username.as_str()
         {
+            tracing::info!(
+                target: "audit",
+                event = "nc.object_rejected",
+                reason = "url_user_mismatch",
+                caller_id = %session.user.id,
+                url_user = %url_user,
+                "👮🏻‍♂️ NextCloud request refused: the URL names another user than the credential",
+            );
             return Err(StatusCode::FORBIDDEN.into_response());
         }
 

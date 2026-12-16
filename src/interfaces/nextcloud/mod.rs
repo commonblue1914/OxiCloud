@@ -8,7 +8,9 @@ pub mod routes;
 pub mod session;
 pub mod status_handler;
 pub mod trashbin_handler;
+pub mod tus_handler;
 pub mod uploads_handler;
+pub mod versions_handler;
 pub mod webdav_handler;
 
 use std::collections::HashMap;
@@ -146,7 +148,7 @@ pub(crate) async fn nc_creation_times(
 /// one client is not the week's answer, but it is the first evidence, and
 /// it points at "no".
 ///
-/// Those two are reported every time and that is fine: both are advisory
+/// Both are advisory
 /// on a whole-file PUT, where `Content-Length` already gives the size and
 /// our own chunked protocol carries its own `total_size`. Worth knowing if
 /// a quota pre-check or an early reject on oversized uploads is ever added
@@ -159,10 +161,12 @@ pub(crate) async fn nc_creation_times(
 /// keep watching. Nothing branches on it, so leaving it compiled in costs a
 /// header-map walk on the two NC upload paths when the level is disabled.
 fn log_unhandled_oc_headers(headers: &HeaderMap, surface: &str) {
-    // Headers this server ACTS ON. `x-oc-mtime` is the only one today —
-    // verified by grep, not assumed. Extend when a header starts being
-    // handled, or the probe reports it as unknown forever.
-    const HANDLED: &[&str] = &["x-oc-mtime"];
+    // Headers this server ACTS ON — verified by grep, not assumed. Extend
+    // when a header starts being handled, or the probe reports it as
+    // unknown forever. `oc-total-length` counts when chunks are assembled
+    // (`uploads_handler::require_all_chunks`); on a whole-file PUT it
+    // stays advisory, as above.
+    const HANDLED: &[&str] = &["x-oc-mtime", "oc-total-length"];
 
     // No "known but ignored" list on purpose. The probe is DEBUG-only and
     // run deliberately, so reporting everything is cheaper than keeping a
