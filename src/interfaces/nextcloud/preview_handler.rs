@@ -15,6 +15,7 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::storage_ports::FileReadPort;
 use crate::application::ports::thumbnail_ports::{ThumbnailFormat, ThumbnailPort, ThumbnailSize};
+use crate::application::services::nextcloud_file_id_service::RefusedId;
 use crate::common::di::AppState;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 // One definition of the thumbnail cache policy, shared with the REST
@@ -67,6 +68,8 @@ pub async fn handle_preview(
         Some(nc) => match nc.file_ids.get_oxicloud_id(nc_file_id).await {
             Ok(id) => id,
             Err(_) => {
+                nc.file_ids
+                    .audit_refused(user.id, "preview", RefusedId::Numeric(nc_file_id));
                 return Response::builder()
                     .status(StatusCode::NOT_FOUND)
                     .body(Body::from("File not found"))

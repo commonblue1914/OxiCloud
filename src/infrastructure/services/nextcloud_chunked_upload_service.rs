@@ -1,10 +1,18 @@
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tokio::fs;
 
 use crate::common::errors::{DomainError, Result};
+use crate::infrastructure::services::tenant_upload_root::TenantUploadRoot;
 
-/// In-RAM running byte counter per upload session (`user/upload_id` →
+/// Directory under an uploads root that holds NextCloud chunk sessions.
+const NEXTCLOUD_DIR: &str = "nextcloud";
+
+/// A session nobody has written to for this long is abandoned. NextCloud
+/// gives its own upload directories a day as well.
+pub const SESSION_IDLE_LIMIT: Duration = Duration::from_secs(24 * 3600);
+
+/// In-RAM running byte counter per upload session (session directory →
 /// bytes accepted so far). The per-chunk quota gate used to recompute
 /// this by listing the whole session directory and stat-ing every chunk
 /// on EVERY chunk PUT — O(k) stats for chunk k, O(N²/2) over an upload
@@ -13,7 +21,7 @@ use crate::common::errors::{DomainError, Result};
 /// from the directory listing, so crash-correctness is unchanged
 /// (benches/NC-CHUNK-GATE.md). Sessions are forgotten on cleanup; the
 /// TTL reaps counters for sessions the client abandoned.
-fn build_session_bytes_cache() -> moka::sync::Cache<String, u64> {
+fn build_session_bytes_cache() -> moka::sync::Cache<PathBuf, u64> {
     moka::sync::Cache::builder()
         .max_capacity(100_000)
         .time_to_idle(Duration::from_secs(24 * 3600))
@@ -22,42 +30,40 @@ fn build_session_bytes_cache() -> moka::sync::Cache<String, u64> {
 
 #[derive(Clone)]
 pub struct NextcloudChunkedUploadService {
-    pub base_dir: PathBuf,
+    /// A session is named by the client and filed under a username, and
+    /// neither is unique across tenants, so the tenant comes first in
+    /// every path here.
+    uploads: TenantUploadRoot,
     /// See [`build_session_bytes_cache`]. Cloning the service shares the
     /// counter (moka `Cache` clones are handles to the same store).
-    session_bytes: moka::sync::Cache<String, u64>,
+    session_bytes: moka::sync::Cache<PathBuf, u64>,
 }
 
 impl NextcloudChunkedUploadService {
-    pub fn new(base_dir: PathBuf) -> Self {
+    pub fn new(chunk_root: &Path, storage_path: &Path) -> Self {
         Self {
-            base_dir,
+            uploads: TenantUploadRoot::new(chunk_root, storage_path, NEXTCLOUD_DIR),
             session_bytes: build_session_bytes_cache(),
         }
     }
 
     pub fn new_stub() -> Self {
-        Self {
-            base_dir: PathBuf::from("./storage/.uploads/nextcloud"),
-            session_bytes: build_session_bytes_cache(),
-        }
-    }
-
-    fn bytes_key(user: &str, upload_id: &str) -> String {
-        format!("{user}/{upload_id}")
+        Self::new(Path::new("./storage/.uploads"), Path::new("./storage"))
     }
 
     /// Session bytes accepted so far, if the counter is warm.
     /// `None` = rebuild from the directory listing and call
     /// [`Self::set_session_bytes`].
     pub fn cached_session_bytes(&self, user: &str, upload_id: &str) -> Option<u64> {
-        self.session_bytes.get(&Self::bytes_key(user, upload_id))
+        self.session_bytes
+            .get(&self.safe_session_dir(user, upload_id).ok()?)
     }
 
     /// Seed / overwrite the session counter (post-rebuild or on MKCOL).
     pub fn set_session_bytes(&self, user: &str, upload_id: &str, bytes: u64) {
-        self.session_bytes
-            .insert(Self::bytes_key(user, upload_id), bytes);
+        if let Ok(key) = self.safe_session_dir(user, upload_id) {
+            self.session_bytes.insert(key, bytes);
+        }
     }
 
     /// Add an accepted chunk's bytes to the counter (no-op when cold —
@@ -65,8 +71,9 @@ impl NextcloudChunkedUploadService {
     /// could drop an increment; the counter is a gate hint, and the
     /// MOVE-time quota check stays authoritative.
     pub fn bump_session_bytes(&self, user: &str, upload_id: &str, delta: u64) {
-        let key = Self::bytes_key(user, upload_id);
-        if let Some(current) = self.session_bytes.get(&key) {
+        if let Ok(key) = self.safe_session_dir(user, upload_id)
+            && let Some(current) = self.session_bytes.get(&key)
+        {
             self.session_bytes
                 .insert(key, current.saturating_add(delta));
         }
@@ -75,8 +82,9 @@ impl NextcloudChunkedUploadService {
     /// Drop the counter (session cleanup, or a chunk overwrite made the
     /// running total untrustworthy — rebuilt lazily on next use).
     pub fn forget_session_bytes(&self, user: &str, upload_id: &str) {
-        self.session_bytes
-            .invalidate(&Self::bytes_key(user, upload_id));
+        if let Ok(key) = self.safe_session_dir(user, upload_id) {
+            self.session_bytes.invalidate(&key);
+        }
     }
 
     /// Validate that a path component contains no traversal characters.
@@ -95,11 +103,12 @@ impl NextcloudChunkedUploadService {
         Ok(())
     }
 
-    /// Build a session directory path and verify it's inside base_dir.
+    /// The session's directory, always inside the current tenant's own
+    /// uploads root. No tenant in scope is an error, not a directory.
     fn safe_session_dir(&self, user: &str, upload_id: &str) -> Result<PathBuf> {
         Self::validate_path_component(user, "username")?;
         Self::validate_path_component(upload_id, "upload_id")?;
-        Ok(self.base_dir.join(user).join(upload_id))
+        Ok(self.uploads.resolve()?.join(user).join(upload_id))
     }
 
     /// Create a new upload session directory.
@@ -120,7 +129,7 @@ impl NextcloudChunkedUploadService {
     /// owns the I/O (open, write, fsync, size enforcement, cleanup on
     /// failure). All three `validate_path_component` calls run before the
     /// path is constructed, so a returned `PathBuf` is always inside
-    /// `base_dir/{user}/{upload_id}`.
+    /// `<uploads root>/{user}/{upload_id}`.
     pub fn safe_chunk_path(
         &self,
         user: &str,
@@ -201,8 +210,8 @@ impl NextcloudChunkedUploadService {
             entries.push(name);
         }
 
-        // Sort chunks numerically (Nextcloud sends them as "00001", "00002", ...).
-        entries.sort();
+        // Sort chunks by assembly position (see `compare_chunk_names`).
+        entries.sort_by(|a, b| compare_chunk_names(a, b));
 
         Ok(entries.iter().map(|n| session_dir.join(n)).collect())
     }
@@ -217,6 +226,59 @@ impl NextcloudChunkedUploadService {
         }
         self.forget_session_bytes(user, upload_id);
         Ok(())
+    }
+
+    /// Remove the current tenant's sessions that nobody has written to for
+    /// `idle`, whoever they belong to.
+    ///
+    /// A client that gives up sends no DELETE, and nothing else ever
+    /// removed its chunks: they stayed on the disk all tenants share, and
+    /// count against no quota. A client that does come back finds no
+    /// session (404) and starts over; nothing stored is touched.
+    pub async fn remove_idle_sessions(&self, idle: Duration) -> Result<IdleSessions> {
+        let io = |e: std::io::Error| DomainError::internal_error("ChunkedUpload", e.to_string());
+        let now = SystemTime::now();
+        let mut out = IdleSessions::default();
+        for user_dir in subdirectories(&self.uploads.resolve()?).await.map_err(io)? {
+            for session_dir in subdirectories(&user_dir).await.map_err(io)? {
+                let removed = match last_write(&session_dir).await {
+                    // No usable time, or one in the future: leave it.
+                    Ok(Some(at)) if now.duration_since(at).is_ok_and(|age| age >= idle) => {
+                        fs::remove_dir_all(&session_dir).await
+                    }
+                    Ok(_) => continue,
+                    Err(e) => Err(e),
+                };
+                match removed {
+                    Ok(()) => {
+                        self.session_bytes.invalidate(&session_dir);
+                        out.removed += 1;
+                        tracing::info!(
+                            target: "audit",
+                            event = "upload.session_expired",
+                            reason = "idle",
+                            session = %session_dir.display(),
+                            "🧽 abandoned chunked upload removed",
+                        );
+                    }
+                    // Finished or cancelled by its client just now.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::error!(
+                            target: "audit",
+                            event = "upload.session_expiry_failed",
+                            reason = "partial_bytes_unlink_failed",
+                            session = %session_dir.display(),
+                            "👮🏻‍♂️ could not remove an abandoned chunked upload: {e}",
+                        );
+                        out.failed += 1;
+                        out.first_error
+                            .get_or_insert_with(|| format!("{}: {e}", session_dir.display()));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Check if a session directory exists.
@@ -288,13 +350,50 @@ impl NextcloudChunkedUploadService {
         // Sort by chunk name so PROPFIND output is deterministic
         // (clients don't strictly require this, but reproducible
         // listings make debugging from logs much easier).
-        chunks.sort_by(|a, b| a.name.cmp(&b.name));
+        chunks.sort_by(|a, b| compare_chunk_names(&a.name, &b.name));
 
         Ok(Some(SessionListing {
             session_mtime,
             chunks,
         }))
     }
+}
+
+/// What [`NextcloudChunkedUploadService::remove_idle_sessions`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct IdleSessions {
+    pub removed: u64,
+    /// Sessions left on disk because they could not be read or removed.
+    pub failed: u64,
+    pub first_error: Option<String>,
+}
+
+/// The directories directly inside `dir`; none if it does not exist.
+async fn subdirectories(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut entries = match fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_dir() {
+            out.push(entry.path());
+        }
+    }
+    Ok(out)
+}
+
+/// When a session was last written to: the latest change of the directory
+/// or of a chunk in it (a chunk being received, or sent again, changes only
+/// itself).
+async fn last_write(session_dir: &Path) -> std::io::Result<Option<SystemTime>> {
+    let mut latest = fs::metadata(session_dir).await?.modified().ok();
+    let mut entries = fs::read_dir(session_dir).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        latest = latest.max(entry.metadata().await?.modified().ok());
+    }
+    Ok(latest)
 }
 
 /// One chunk file inside an upload session.
@@ -314,14 +413,125 @@ pub struct SessionListing {
     pub chunks: Vec<ChunkInfo>,
 }
 
+/// Assembly order of two chunk names. NextCloud chunking v2 names chunks
+/// by their integer position (`1`..`10000`); the desktop client zero-pads
+/// them but other clients send `1`, `2`, … `10`, `11`, where a plain string
+/// sort would assemble `1, 10, 11, 2, …` and silently corrupt the file.
+/// Integer names therefore compare numerically, ahead of any non-integer
+/// name; ties (`1` vs `01`) and non-integer names fall back to string order.
+fn compare_chunk_names(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y).then_with(|| a.cmp(b)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_service() -> (NextcloudChunkedUploadService, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("create temp dir");
-        let svc = NextcloudChunkedUploadService::new(dir.path().to_path_buf());
+        let svc = NextcloudChunkedUploadService::new(&dir.path().join(".uploads"), dir.path());
         (svc, dir)
+    }
+
+    /// Sessions were filed under the username alone. With the NextCloud
+    /// surface open to every tenant, `alice` of one tenant would have
+    /// listed, added to and assembled the chunks of `alice` of another.
+    #[tokio::test]
+    async fn the_same_user_and_upload_id_in_two_tenants_are_two_sessions() {
+        use crate::common::tenant_context;
+        use crate::domain::entities::tenant::{DEFAULT_TENANT_ID, TenantId};
+
+        let (svc, dir) = test_service();
+        let other = TenantId(uuid::Uuid::new_v4());
+
+        tenant_context::scope(DEFAULT_TENANT_ID, async {
+            svc.create_session("alice", "upload-001").await.unwrap();
+            svc.store_chunk("alice", "upload-001", "00001", b"default")
+                .await
+                .unwrap();
+        })
+        .await;
+        // The default tenant keeps the layout it always had.
+        assert!(
+            dir.path()
+                .join(".uploads/nextcloud/alice/upload-001/00001")
+                .exists()
+        );
+
+        tenant_context::scope(other, async {
+            assert!(!svc.session_exists("alice", "upload-001").await);
+            assert_eq!(svc.cached_session_bytes("alice", "upload-001"), None);
+            svc.create_session("alice", "upload-001").await.unwrap();
+            svc.store_chunk("alice", "upload-001", "00001", b"other")
+                .await
+                .unwrap();
+            assert_eq!(svc.cached_session_bytes("alice", "upload-001"), Some(5));
+            svc.cleanup("alice", "upload-001").await.unwrap();
+        })
+        .await;
+
+        tenant_context::scope(DEFAULT_TENANT_ID, async {
+            assert_eq!(svc.cached_session_bytes("alice", "upload-001"), Some(7));
+            assert_eq!(concat_chunks(&svc, "alice", "upload-001").await, b"default");
+        })
+        .await;
+    }
+
+    /// Nothing ever removed the chunks of a client that gave up: any
+    /// tenant's user could fill the disk all tenants share. A session that
+    /// is still being written to, and another tenant's, are left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_this_tenant_s_abandoned_sessions_are_removed() {
+        use crate::common::tenant_context;
+        use crate::domain::entities::tenant::{DEFAULT_TENANT_ID, TenantId};
+
+        let (svc, dir) = test_service();
+        let other = TenantId(uuid::Uuid::new_v4());
+        let age = |path: PathBuf| {
+            std::fs::File::open(path)
+                .and_then(|f| f.set_modified(SystemTime::now() - 2 * SESSION_IDLE_LIMIT))
+                .expect("set mtime")
+        };
+        for tenant in [DEFAULT_TENANT_ID, other] {
+            tenant_context::scope(tenant, async {
+                for id in ["abandoned", "resumed"] {
+                    svc.create_session("alice", id).await.unwrap();
+                    for chunk in ["1", "2"] {
+                        svc.store_chunk("alice", id, chunk, b"x").await.unwrap();
+                        age(svc.safe_chunk_path("alice", id, chunk).unwrap());
+                    }
+                }
+                // Sent again: the directory itself does not change.
+                svc.store_chunk("alice", "resumed", "1", b"y")
+                    .await
+                    .unwrap();
+                for id in ["abandoned", "resumed"] {
+                    age(svc.safe_session_dir("alice", id).unwrap());
+                }
+            })
+            .await;
+        }
+
+        let report = tenant_context::scope(
+            DEFAULT_TENANT_ID,
+            svc.remove_idle_sessions(SESSION_IDLE_LIMIT),
+        )
+        .await
+        .unwrap();
+        assert_eq!((report.removed, report.failed), (1, 0));
+        let sessions = dir.path().join(".uploads/nextcloud/alice");
+        assert!(!sessions.join("abandoned").exists());
+        assert!(sessions.join("resumed/2").exists());
+        tenant_context::scope(other, async {
+            assert!(svc.session_exists("alice", "abandoned").await);
+        })
+        .await;
     }
 
     #[tokio::test]
@@ -383,6 +593,42 @@ mod tests {
 
         // Chunks were stored in order 3,1,2 but must concatenate as "ABC".
         assert_eq!(concat_chunks(&svc, "alice", "upload-003").await, b"ABC");
+    }
+
+    /// #907: unpadded chunk names `1..11` were string-sorted, so the file
+    /// was assembled as `1,10,11,2,…,9` and the MOVE still answered 201.
+    #[tokio::test]
+    async fn test_unpadded_chunk_names_assemble_in_numeric_order() {
+        let (svc, _dir) = test_service();
+        svc.create_session("alice", "upload-006").await.unwrap();
+
+        for i in 1..=11 {
+            svc.store_chunk(
+                "alice",
+                "upload-006",
+                &i.to_string(),
+                format!("[{i}]").as_bytes(),
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            concat_chunks(&svc, "alice", "upload-006").await,
+            b"[1][2][3][4][5][6][7][8][9][10][11]"
+        );
+
+        let listed: Vec<String> = svc
+            .list_chunks("alice", "upload-006")
+            .await
+            .unwrap()
+            .unwrap()
+            .chunks
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let expected: Vec<String> = (1..=11).map(|i| i.to_string()).collect();
+        assert_eq!(listed, expected);
     }
 
     #[tokio::test]

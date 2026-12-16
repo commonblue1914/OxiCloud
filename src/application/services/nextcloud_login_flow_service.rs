@@ -11,6 +11,13 @@
 //! than of this module. Full reasoning, and the rule for whether new auth
 //! state belongs here or in the database:
 //! `docs/architecture/auth-state-storage.md`.
+//!
+//! **A flow belongs to the tenant it was started on.** The map is shared by
+//! every tenant of the process, so each flow records its tenant and every
+//! lookup goes through [`FlowState::own`] or [`FlowState::own_mut`]: from
+//! another tenant's hostname a flow is as unknown as one that never
+//! existed, and the audit log says which it was. Without that, a flow
+//! started on A and granted on B would hand A's client a credential of B.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,8 +26,16 @@ use std::time::{Duration, Instant};
 use rand_core::RngCore;
 use uuid::Uuid;
 
+use crate::common::tenant_context;
+use crate::domain::entities::tenant::TenantId;
+
 /// Maximum number of concurrent pending login flows to prevent memory exhaustion.
 const MAX_PENDING_FLOWS: usize = 1000;
+
+/// What one tenant may hold of [`MAX_PENDING_FLOWS`] in multi-tenant mode.
+/// Starting a flow needs no credential, so without a share of its own any
+/// tenant's hostname could be used to stop every other tenant pairing.
+const MAX_PENDING_FLOWS_PER_TENANT: usize = MAX_PENDING_FLOWS / 4;
 
 #[derive(Debug, Clone)]
 pub struct LoginFlowInfo {
@@ -32,6 +47,8 @@ pub struct LoginFlowInfo {
 #[derive(Debug)]
 pub enum LoginFlowError {
     TooManyPendingFlows,
+    /// Multi-tenant work outside a tenant scope: nobody to pair for.
+    NoTenant,
 }
 
 /// What a pending flow will do once its login completes.
@@ -93,6 +110,8 @@ pub struct LoginResult {
 
 #[derive(Debug)]
 struct PendingFlow {
+    /// The tenant whose hostname the client started the flow on.
+    tenant: TenantId,
     created_at: Instant,
     poll_token: String,
     /// Set after the user authenticates on the login page **and** has more
@@ -153,6 +172,39 @@ struct FlowState {
     poll_to_flow: HashMap<String, String>,
 }
 
+impl FlowState {
+    /// The flow, if it was started on the current tenant's hostname.
+    fn own(&self, flow_token: &str) -> Option<&PendingFlow> {
+        let flow = self.flows.get(flow_token)?;
+        admit(flow.tenant).then_some(flow)
+    }
+
+    fn own_mut(&mut self, flow_token: &str) -> Option<&mut PendingFlow> {
+        let flow = self.flows.get_mut(flow_token)?;
+        admit(flow.tenant).then_some(flow)
+    }
+}
+
+/// Whether the current request may see a flow of `flow_tenant`, audited
+/// when it may not. The caller answers exactly as for an unknown token.
+fn admit(flow_tenant: TenantId) -> bool {
+    if tenant_context::admits(flow_tenant) {
+        return true;
+    }
+    let here = tenant_context::current()
+        .map(|t| t.to_string())
+        .unwrap_or_default();
+    tracing::info!(
+        target: "audit",
+        event = "nc_login_flow.rejected",
+        reason = "flow_of_other_tenant",
+        request_tenant = %here,
+        flow_tenant = %flow_tenant,
+        "👮🏻‍♂️ pairing refused: the flow was started on another tenant's hostname",
+    );
+    false
+}
+
 #[derive(Clone)]
 pub struct NextcloudLoginFlowService {
     ttl: Duration,
@@ -188,7 +240,16 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
 
+        let Some(tenant) = tenant_context::current() else {
+            return Err(LoginFlowError::NoTenant);
+        };
         if state.flows.len() >= MAX_PENDING_FLOWS {
+            return Err(LoginFlowError::TooManyPendingFlows);
+        }
+        if tenant_context::is_multi_tenant()
+            && state.flows.values().filter(|f| f.tenant == tenant).count()
+                >= MAX_PENDING_FLOWS_PER_TENANT
+        {
             return Err(LoginFlowError::TooManyPendingFlows);
         }
 
@@ -201,6 +262,7 @@ impl NextcloudLoginFlowService {
         state.flows.insert(
             flow_token.clone(),
             PendingFlow {
+                tenant,
                 created_at: Instant::now(),
                 poll_token: poll_token.clone(),
                 pending_user_id: None,
@@ -236,8 +298,7 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
         state
-            .flows
-            .get(flow_token)
+            .own(flow_token)
             .and_then(|f| f.client_user_agent.clone())
     }
 
@@ -250,7 +311,7 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
 
-        let flow = state.flows.get(flow_token)?;
+        let flow = state.own(flow_token)?;
         let elapsed = flow.created_at.elapsed();
         Some(PendingFlowInfo {
             kind: flow.kind,
@@ -279,13 +340,13 @@ impl NextcloudLoginFlowService {
     pub fn deny(&self, flow_token: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
-        state.flows.remove(flow_token).is_some()
+        state.own(flow_token).is_some() && state.flows.remove(flow_token).is_some()
     }
 
     pub fn flow_exists(&self, flow_token: &str) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
-        state.flows.contains_key(flow_token)
+        state.own(flow_token).is_some()
     }
 
     /// Stash a verified user_id on the flow so a follow-up drive-pick
@@ -298,7 +359,7 @@ impl NextcloudLoginFlowService {
     pub fn mark_awaiting_drive(&self, flow_token: &str, user_id: Uuid) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
-        match state.flows.get_mut(flow_token) {
+        match state.own_mut(flow_token) {
             Some(pending) => {
                 pending.pending_user_id = Some(user_id);
                 true
@@ -326,7 +387,7 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
 
-        let Some(flow) = state.flows.get_mut(flow_token) else {
+        let Some(flow) = state.own_mut(flow_token) else {
             return BrowserClaim::NoSuchFlow;
         };
 
@@ -351,8 +412,7 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
         state
-            .flows
-            .get_mut(flow_token)
+            .own_mut(flow_token)
             .and_then(|pending| pending.pending_user_id.take())
     }
 
@@ -367,7 +427,7 @@ impl NextcloudLoginFlowService {
     pub fn set_pending_app_password_label(&self, flow_token: &str, label: &str) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
-        if let Some(pending) = state.flows.get_mut(flow_token) {
+        if let Some(pending) = state.own_mut(flow_token) {
             pending.pending_app_password_label = Some(label.to_string());
         }
     }
@@ -380,8 +440,7 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
         state
-            .flows
-            .get_mut(flow_token)
+            .own_mut(flow_token)
             .and_then(|pending| pending.pending_app_password_label.take())
     }
 
@@ -395,7 +454,7 @@ impl NextcloudLoginFlowService {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         prune_expired(&mut state, self.ttl);
 
-        let pending = match state.flows.get_mut(flow_token) {
+        let pending = match state.own_mut(flow_token) {
             Some(pending) => pending,
             None => return false,
         };
@@ -414,7 +473,7 @@ impl NextcloudLoginFlowService {
         prune_expired(&mut state, self.ttl);
 
         let flow_token = state.poll_to_flow.get(poll_token).cloned()?;
-        let pending = state.flows.get_mut(&flow_token)?;
+        let pending = state.own_mut(&flow_token)?;
 
         if let Some(result) = pending.completed.take() {
             state.poll_to_flow.remove(poll_token);
@@ -456,6 +515,47 @@ mod tests {
 
     fn service() -> NextcloudLoginFlowService {
         NextcloudLoginFlowService::new(Duration::from_secs(600))
+    }
+
+    /// The pending-flow map is shared by every tenant of the process. A
+    /// flow started on A's hostname must be as unknown on B's as a token
+    /// that never existed: seeing it would let B's user complete it, and
+    /// A's client would collect a credential of B.
+    #[test]
+    fn a_flow_is_invisible_from_another_tenant() {
+        use crate::common::tenant_context::sync_scope;
+        let a = TenantId(Uuid::from_u128(1));
+        let b = TenantId(Uuid::from_u128(2));
+        let svc = service();
+        let info = sync_scope(a, || svc.initiate("https://a.example.com", Some("mirall"))).unwrap();
+        let token = info.login_url.rsplit('/').next().unwrap().to_string();
+
+        sync_scope(b, || {
+            assert!(!svc.flow_exists(&token));
+            assert!(svc.describe(&token).is_none());
+            assert!(svc.client_user_agent(&token).is_none());
+            assert!(!svc.mark_awaiting_drive(&token, Uuid::nil()));
+            assert_eq!(
+                svc.claim_browser(&token, None),
+                BrowserClaim::NoSuchFlow,
+                "B must not bind A's flow to its own browser"
+            );
+            assert!(!svc.deny(&token), "B must not cancel A's pairing");
+            assert!(!svc.complete(&token, "eve", "https://b.example.com", "secret"));
+            assert!(svc.poll(&info.poll_token).is_none());
+        });
+
+        // Untouched for its own tenant, and collected only there.
+        sync_scope(a, || {
+            assert!(svc.flow_exists(&token));
+            assert!(svc.complete(&token, "alice", "https://a.example.com", "secret"));
+        });
+        assert!(
+            sync_scope(b, || svc.poll(&info.poll_token)).is_none(),
+            "a completed flow must not be collected, nor consumed, from B"
+        );
+        let result = sync_scope(a, || svc.poll(&info.poll_token)).expect("A's client collects it");
+        assert_eq!(result.login_name, "alice");
     }
 
     #[test]

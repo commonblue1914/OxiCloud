@@ -1,6 +1,6 @@
 # Multi-Tenancy
 
-> Status: **M1, experimental.** Off by default. Single-tenant installs see
+> Status: **M2, experimental.** Off by default. Single-tenant installs see
 > no behaviour change; every existing row belongs to the default tenant.
 > Design history and the rejected alternatives: `docs/plan/multi-tenant-m0-inventory.md` § 6.
 
@@ -55,18 +55,23 @@ could not keep tenants apart must not start in a mode that promises it.
   (auth, files, folders, uploads, drives, trash, recent, favorites, grants,
   users, shares, config, status, i18n, plus GET-only group and contact
   search, and under `/api/s/{token}` exactly the link landing, the
-  password check and the drop upload).
+  password check and the drop upload), and the file-sync doors listed
+  under [WebDAV and Nextcloud clients](#webdav-and-nextcloud-clients-m2-phase-e).
   Everything else answers 404 with audit `tenancy.surface_blocked`.
+- A `COPY` or `MOVE` whose `Destination` names another host is refused
+  with 502 (RFC 4918 § 9.8.4; audit `tenancy.request_rejected`, reason
+  `destination_on_other_host`). The handlers read only the destination's
+  path, so without this a move "to tenant B" was carried out inside
+  tenant A and reported as done.
   `/api/setup`, `/api/admin/*` (except users, sessions and
   `/api/admin/tenant`) and `/api/platform/*` are the default tenant's
   only.
 - Features that are not tenant-isolated yet are **forced off** in config
   (`AppConfig::apply_multi_tenant_feature_limits`): search, music, photos,
-  places, faces, video thumbnails, external mounts, WebDAV, CalDAV,
-  CardDAV, calendars, NextCloud, message bus, markdown collaboration, WOPI.
-  Basic (app-password) auth is refused. Also off: ZIP / batch download
-  (through a public link too), content-hash lookups and magic-link
-  invitations.
+  places, faces, video thumbnails, external mounts, CalDAV, CardDAV,
+  calendars, message bus, markdown collaboration, WOPI. Also off: ZIP /
+  batch download (through a public link too), content-hash lookups and
+  magic-link invitations.
 - Public links and upload-only drops are served (M2 phase C) but are
   **off per tenant until its administrator enables them**; see
   [Public links](#public-links-and-drops-m2-phase-c).
@@ -81,6 +86,8 @@ could not keep tenants apart must not start in a mode that promises it.
   door that validates a token (Bearer, cookie, refresh). Audit:
   `tenancy.cross_tenant_rejected`, reason `token_of_other_tenant`.
 - Minting outside a tenant scope is refused in multi-tenant mode.
+- App passwords (Basic auth) and Login Flow v2 are per tenant; see
+  [WebDAV and Nextcloud clients](#webdav-and-nextcloud-clients-m2-phase-e).
 - Live per-request user flags (`get_user_flags`) answer NotFound for a
   user of another tenant, and revoke a token whose user's **membership**
   (`auth.tenant_memberships.state`) is no longer active. Login and refresh
@@ -203,6 +210,84 @@ them under `/api/admin/tenant/uploads`, and the
 expiry job runs once per tenant under that tenant's context. Details:
 [Resumable Uploads and Conflict Handling](resumable-uploads.md).
 
+## WebDAV and Nextcloud clients (M2 phase E)
+
+`/webdav` follows `OXICLOUD_ENABLE_WEBDAV` as in single-tenant mode, and
+the Nextcloud API `OXICLOUD_ENABLE_NEXTCLOUD` (off by default). With the
+second on, `OXICLOUD_MULTI_TENANT` serves the file-sync part of it and
+nothing else.
+
+| Open on every tenant's hostname | Still 404 |
+|---|---|
+| `/webdav`; `/status.php`; `/remote.php/webdav`; `/remote.php/dav/{files,uploads,trashbin,versions,avatars}`; `/ocs` capabilities, user, users, app password, notifications, recommendations, sharing, search; `/index.php/{204,login/v2,core/preview,avatar}`; `/login/v2`; `/api/auth/app-passwords`, `/api/auth/pending-flow` | `/caldav`, `/carddav`, `/remote.php/dav/{calendars,addressbooks,principals}`, `/.well-known/{caldav,carddav}`, any other `/remote.php`, `/ocs` or `/index.php` path, `/public.php`, `/ocm`, `/wopi` |
+
+**Why calendars and contacts stay off.** Their tables carry `tenant_id`
+and RLS, but the doors were not walked: discovery under `/.well-known`,
+principal URLs, shared calendars and their sync collections each need the
+same review the file doors got here. Not trivially contained, so not done.
+
+### Client credentials
+
+Two tenants can each have an `owner`, so nothing may be keyed by username
+alone.
+
+| State | Key |
+|---|---|
+| App password lookup | the request's tenant, by RLS |
+| Verification cache (300 s) | tenant + username + secret |
+| Failed-login lockout | tenant + username + client address |
+| Pending Login Flow v2 pairings | the tenant that started it; also a cap per tenant, so one tenant cannot use up the table |
+| Back-off of a client that keeps failing (429) | tenant + client address + user agent |
+
+An app password of tenant A on B's hostname is refused exactly like one
+nobody has: 401, audit `auth.login_rejected`, reason
+`credential_of_other_tenant`. That line names the 8-character prefix only
+when the secret MATCHED a stored credential. A secret that matched none
+(`unknown_app_password`) is most likely the user's account password typed
+into a client, and no part of it is logged. Nor is a pairing's token:
+whoever holds the poll token can collect the app password.
+
+A pairing started on A cannot be described, granted, denied or polled on
+B: 404, audit `nc_login_flow.rejected`, reason `flow_of_other_tenant`.
+The attempt does not consume it. The URLs handed to the client (login
+page, poll endpoint, `server`, theming) are built from the hostname the
+request came in on (`tenant_context::base_url_here`), not from the
+instance's one base URL.
+
+### Ids, paths and state
+
+- **Numeric file ids** come from one sequence for the whole server, so a
+  neighbour's id is easy to guess. On `versions/{id}` and
+  `core/preview?fileId=` a foreign id answers like an unknown one. So do
+  trash item ids and the folder id in a `user~{folder}` drive marker.
+  Audit `nc.object_rejected`, reasons `unknown_object`, `not_accessible`,
+  `object_of_other_tenant`, with the door in `door`.
+- **WebDAV locks** are held in memory per drive and path. They were keyed
+  by path alone, so two users' (and two tenants') files at the same path
+  locked each other out, in single-tenant mode too.
+- **Chunked uploads** (`/remote.php/dav/uploads/{user}/{session}`) are
+  staged in `<storage>/.tenants/<id>/.uploads/nextcloud/`. The default
+  tenant keeps its existing directory. A session nobody has written to for
+  24 hours is removed by the `resumable_uploads_expiry` job.
+- **A chunked upload is stored only when it is whole.** The final `MOVE`
+  compares the chunks with the client's `OC-Total-Length` (400 on a
+  mismatch, as in Nextcloud). Without that header the client is taken at
+  its word, except that a session without any chunk does not empty a file
+  that has content. Audit `upload.assembly_rejected`, reasons
+  `size_mismatch`, `no_chunks`, `unknown_session`. The chunks stay, so the
+  client can send the missing one and `MOVE` again.
+
+### Nextcloud file versions, tus, quotas
+
+- `/remote.php/dav/versions/{user}/versions/{fileid}` serves the history
+  of [File Versions](file-versions.md#nextcloud-clients).
+- `files.tus_support` is advertised and a tus creation `POST` to a WebDAV
+  folder URL works: [Resumable Uploads](resumable-uploads.md#tus-on-the-webdav-path).
+- `quota-available-bytes`, `quota-used-bytes` and the OCS `quota` block
+  report the smallest of the drive's, the user's and the tenant's room.
+  The gates are the ones every other door uses, so a write past any of
+  them is 507.
+
 ## Tenant administration
 
 `/api/platform/tenants` (default tenant, Owner role, admin scope):
@@ -226,6 +311,11 @@ at `/api/admin/tenant/link-policy`.
   server processes (host cache TTL).
 - Everything in the forced-off feature list above.
 - A public-link token is unique across the whole server, not per tenant.
+- Pending Nextcloud pairings, WebDAV locks and the app-password cache are
+  held by one server process: several processes need sticky routing
+  ([Where authentication state lives](auth-state-storage.md)).
+- Mails that carry a link (login help, for example) still use the
+  instance's base URL, not the tenant's hostname.
 - A read link's open visitor session outlives a password change until
   the session expires (8 h); revoking the link ends it at once.
 
@@ -239,4 +329,7 @@ at `/api/admin/tenant/link-policy`.
 | Tenant quota and owner departure: a fresh tenant's quota refuses a write and prunes history instead of refusing a save, lifting it lifts the refusal, other tenants unaffected, no platform API on a tenant hostname; a successor from another tenant refused, another tenant's admin cannot act on the user, custody records and handed-over drives stay in the tenant, refusals audited | `tests/multitenant/40_tenant_quota_and_departure.hurl` + DB and log checks in `run.sh` |
 | Tenant quota counters: triggers keep them in step, pruning takes the oldest versions and never a file, recompute repairs drift, another tenant's writes leave them alone | `tenant_quota_pg_repository.rs` (`--features integration_tests`) |
 | Public links and drops: one tenant's token, visitor session and unlock cookie refused on the other's hostname exactly like an unknown token; links off by default and closed again when the admin switches them off; a drop's file, blob and provenance rows land in its own tenant; audit reasons present, no full token in the log | `tests/multitenant/50_links_and_drops.hurl` + DB, blob and log checks in `run.sh`; `multi_tenant_db_isolation.rs` step 10 |
+| WebDAV and the Nextcloud API on two tenants with the same user name, paths and upload ids: app passwords, pairings, locks, chunk sessions, versions, trash ids, drive markers and tus uploads of one tenant unknown on the other; destinations on another host refused; tenant quota reported and enforced; a deactivated user's client shut out; chunks staged per tenant; no part of an unmatched password in the log | `tests/multitenant/70_webdav_and_nextcloud.hurl` + DB, disk and log checks in `run.sh`; `multi_tenant_db_isolation.rs` step 11 |
+| An abandoned chunked upload of one tenant removed, another tenant's current one kept | `tests/multitenant/72_chunk_session_expiry.hurl` + disk checks in `run.sh`; unit test in `nextcloud_chunked_upload_service.rs` |
+| `/webdav/` listing every drive at its root: each tenant's own drives only, the same drive name in two tenants kept apart, app passwords valid after a restart | `tests/multitenant/71_webdav_drive_root.hurl` |
 | Context rules, routing, hostname parsing, allowlist | unit tests in `tenant_context.rs`, `tenant_routed_blob_backend.rs`, `tenant_ports.rs`, `middleware/tenant.rs` |

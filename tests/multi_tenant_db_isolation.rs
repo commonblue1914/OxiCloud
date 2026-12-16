@@ -491,6 +491,118 @@ async fn runtime_role_with_reused_pool_exposes_nothing_without_the_right_tenant(
         );
     }
 
+    // 11. WebDAV and NextCloud clients (M2 phase E), through the
+    //     repositories the server uses. Both tenants have an `owner`, so
+    //     an app password is found by username AND tenant or not at all;
+    //     and the numeric file ids clients see come from one sequence for
+    //     the whole server, so a neighbour's id is easy to guess.
+    {
+        use oxicloud::application::ports::auth_ports::AppPasswordStoragePort;
+        use oxicloud::common::errors::ErrorKind;
+        use oxicloud::infrastructure::repositories::pg::{
+            AppPasswordPgRepository, NextcloudObjectIdRepository,
+        };
+        use std::sync::Arc;
+
+        let mut credentials = Vec::new();
+        for (t, prefix) in [(a, "aaaaaaaa"), (b, "bbbbbbbb")] {
+            let user: Uuid = sqlx::query_scalar(
+                "INSERT INTO auth.users (username, email, password_hash, role, tenant_id)
+                 VALUES ('owner', 'owner@iso.test', 'x', 'user', $1) RETURNING id",
+            )
+            .bind(t.0)
+            .fetch_one(&owner)
+            .await
+            .expect("seed user");
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO auth.app_passwords (user_id, label, password_hash, prefix, tenant_id)
+                 VALUES ($1, 'phone', 'x', $2, $3) RETURNING id",
+            )
+            .bind(user)
+            .bind(prefix)
+            .bind(t.0)
+            .fetch_one(&owner)
+            .await
+            .expect("seed app password");
+            credentials.push(id);
+        }
+        let (cred_a, cred_b) = (credentials[0], credentials[1]);
+
+        let shared_pool = Arc::new(pool.clone());
+        let passwords = AppPasswordPgRepository::new(shared_pool.clone());
+        let ids = NextcloudObjectIdRepository::new(shared_pool.clone());
+
+        assert_eq!(
+            tenant_context::scope(a, passwords.get_by_id(cred_a))
+                .await
+                .expect("A's own credential")
+                .id,
+            cred_a
+        );
+        for outcome in [
+            tenant_context::scope(b, passwords.get_by_id(cred_a)).await,
+            tenant_context::scope(b, passwords.get_by_id(Uuid::new_v4())).await,
+            passwords.get_by_id(cred_b).await,
+        ] {
+            assert_eq!(
+                outcome.expect_err("not this tenant's").kind,
+                ErrorKind::NotFound
+            );
+        }
+        // The audit lookups name the owner from a platform scope only.
+        let by_secret = || passwords.tenant_of_credential("owner", "aaaaaaaa");
+        assert_eq!(
+            tenant_context::platform_scope(by_secret()).await.unwrap(),
+            Some(a.0)
+        );
+        assert_eq!(tenant_context::scope(b, by_secret()).await.unwrap(), None);
+        assert_eq!(
+            tenant_context::platform_scope(passwords.tenant_of_id(cred_b))
+                .await
+                .unwrap(),
+            Some(b.0)
+        );
+        assert_eq!(
+            tenant_context::scope(a, passwords.tenant_of_id(cred_b))
+                .await
+                .unwrap(),
+            None
+        );
+
+        let object = Uuid::new_v4();
+        let nc_id = tenant_context::scope(a, ids.get_or_create_many("file", &[object]))
+            .await
+            .expect("A numbers its file")[&object];
+        assert_eq!(
+            tenant_context::scope(a, ids.get_object_id(nc_id, "file"))
+                .await
+                .expect("A resolves its number"),
+            object.to_string()
+        );
+        for outcome in [
+            tenant_context::scope(b, ids.get_object_id(nc_id, "file")).await,
+            tenant_context::scope(b, ids.get_object_id(nc_id + 1_000_000, "file")).await,
+            ids.get_object_id(nc_id, "file").await,
+        ] {
+            assert_eq!(
+                outcome.expect_err("not this tenant's").kind,
+                ErrorKind::NotFound
+            );
+        }
+        assert_eq!(
+            tenant_context::platform_scope(ids.tenant_of_nc_id(nc_id))
+                .await
+                .unwrap(),
+            Some(a.0)
+        );
+        assert_eq!(
+            tenant_context::scope(b, ids.tenant_of_nc_id(nc_id))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
     pools.primary.close().await;
     pools.maintenance.close().await;
     owner.close().await;

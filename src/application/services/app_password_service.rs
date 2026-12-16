@@ -10,7 +10,9 @@ use crate::application::ports::auth_ports::{
 };
 use crate::application::ports::scope_ports::{CredentialKind, ScopeSet};
 use crate::common::errors::{DomainError, ErrorKind};
+use crate::common::tenant_context;
 use crate::domain::entities::app_password::{AppPassword, AppPasswordOrigin};
+use crate::domain::entities::tenant::TenantId;
 use crate::infrastructure::repositories::pg::AppPasswordPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use crate::infrastructure::services::password_hasher::Argon2PasswordHasher;
@@ -120,8 +122,12 @@ pub struct AppPasswordService {
 
     /// In-memory cache of successful Basic Auth verifications.
     ///
-    /// **Key**: `blake3(username + ":" + password)` — the plain-text password
-    /// is never stored; only a cryptographic hash is kept as lookup key.
+    /// **Key**: `blake3(tenant + username + ":" + password)`, see
+    /// [`auth_cache_key`] — the plain-text password is never stored; only a
+    /// cryptographic hash is kept as lookup key. The tenant is in it because
+    /// a cache hit skips the database, and with it the row-level security
+    /// that would otherwise refuse tenant A's credential on tenant B's
+    /// hostname.
     ///
     /// **Value**: the authenticated identity plus the credential's SCOPE
     /// set — `user_id`, `username`, `email`, `scopes`. No `role`: see
@@ -134,7 +140,7 @@ pub struct AppPasswordService {
     ///
     /// **NOT evicted on revoke**, which is a gap rather than a decision:
     /// a revoked app password keeps authenticating for up to the TTL. The
-    /// key is `blake3(username:password)` and `revoke` holds only the row
+    /// key is a hash of the password and `revoke` holds only the row
     /// id — the plaintext is never stored, so the key cannot be computed
     /// to target it. Closing it means either `invalidate_all()` on any
     /// revoke (one extra Argon2 for every live Basic client, on a rare
@@ -284,7 +290,11 @@ impl AppPasswordService {
             // narrowing is defensible; unreported narrowing is not.
             scopes: granted.to_wire(),
             expires_at: expires_str,
-            instructions: Self::instructions(&username, &plain_token_for_curl, &self.base_url),
+            instructions: Self::instructions(
+                &username,
+                &plain_token_for_curl,
+                &tenant_context::base_url_here(&self.base_url),
+            ),
         })
     }
 
@@ -447,7 +457,11 @@ impl AppPasswordService {
             id: ap.id.to_string(),
             label: ap.label,
             password: password.clone(),
-            instructions: Self::instructions(&username, &password, &self.base_url),
+            instructions: Self::instructions(
+                &username,
+                &password,
+                &tenant_context::base_url_here(&self.base_url),
+            ),
             username,
             scopes: ap.scopes,
             expires_at: ap.expires_at.map(|dt| dt.to_rfc3339()),
@@ -589,11 +603,30 @@ impl AppPasswordService {
     /// One function because delete, update and rotate all need it, and
     /// three copies of a security check drift.
     async fn owned_by(&self, user_id: Uuid, id: Uuid) -> Result<AppPassword, DomainError> {
-        let ap = self
-            .repo
-            .get_by_id(id)
-            .await
-            .map_err(|_| DomainError::not_found("AppPassword", id.to_string()))?;
+        let ap = self.repo.get_by_id(id).await.map_err(|_| {
+            // Another tenant's credential is hidden by row-level security
+            // and reads like an id nobody has; the log tells them apart.
+            let repo = self.repo.clone();
+            tenant_context::audit_unseen(
+                async move { repo.tenant_of_id(id).await },
+                move |owner| {
+                    tracing::info!(
+                        target: "audit",
+                        event = "app_password.access_rejected",
+                        reason = if owner.is_some() {
+                            "credential_of_other_tenant"
+                        } else {
+                            "unknown_credential"
+                        },
+                        caller_id = %user_id,
+                        target_id = %id,
+                        credential_tenant = %owner.map(|t| t.to_string()).unwrap_or_default(),
+                        "👮🏻‍♂️ Caller named an app password this tenant does not have; answered 404",
+                    );
+                },
+            );
+            DomainError::not_found("AppPassword", id.to_string())
+        })?;
 
         if ap.user_id != user_id {
             tracing::info!(
@@ -844,9 +877,16 @@ impl AppPasswordService {
     /// passwords. Uses prefix-based DB lookup to minimize Argon2id attempts.
     ///
     /// Successful verifications are cached for `BASIC_AUTH_CACHE_TTL_SECS`
-    /// keyed by `blake3(username:password)`.  Failed verifications are
-    /// **never** cached, preserving the full Argon2id cost as a brute-force
-    /// deterrent.
+    /// keyed by tenant, username and password (hashed).  Failed
+    /// verifications are **never** cached, preserving the full Argon2id
+    /// cost as a brute-force deterrent.
+    ///
+    /// **Tenant isolation.** The user and the credential are read under the
+    /// request tenant's row-level security, so an app password of another
+    /// tenant is not found and gets the answer a wrong password gets. Every
+    /// refusal is audited as `auth.login_rejected` with
+    /// `origin = "app_password"` and the real reason, including
+    /// `credential_of_other_tenant`.
     pub async fn verify_basic_auth(
         &self,
         username: &str,
@@ -854,14 +894,27 @@ impl AppPasswordService {
         ip: Option<&str>,
         ua: Option<&str>,
     ) -> Result<(Uuid, Arc<str>, Arc<str>, ScopeSet), DomainError> {
-        // ── 1. Compute cache key = blake3("username:password") ────────
+        // Multi-tenant work outside a tenant scope has no tenant to verify
+        // against. Refuse rather than share a key with anything.
+        let Some(tenant) = tenant_context::current() else {
+            tracing::info!(
+                target: "audit",
+                event = "auth.login_rejected",
+                reason = "no_tenant",
+                origin = "app_password",
+                attempted_username = %username,
+                "👮🏻‍♂️ app-password request refused: no tenant to verify it for",
+            );
+            return Err(Self::invalid_credentials());
+        };
+
+        // ── 1. Compute the cache key ──────────────────────────────────
         // Stream the parts into an incremental hasher instead of
         // `blake3::hash(format!("{username}:{password}").as_bytes())` — the
         // `format!` heap-allocated one throw-away `String` per request (this
         // runs before the cache lookup, so even cache hits paid it), and DAV
-        // sync clients hammer Basic auth on every request. Byte-identical key:
-        // blake3 is a stream hash, so `hash(a || ":" || b)` == feeding the same
-        // bytes in order (benches/ROUND19.md §M1).
+        // sync clients hammer Basic auth on every request
+        // (benches/ROUND19.md §M1).
         //
         // `ip` and `ua` are deliberately NOT part of the key. Keying on
         // them would fragment the cache per source address — destroying
@@ -869,13 +922,7 @@ impl AppPasswordService {
         // thundering herd, and handing anyone who can vary a header cheap
         // cache evictions. They are passed to the uncached future instead,
         // so they are recorded by whichever request happens to miss.
-        let cache_key: [u8; 32] = {
-            let mut h = blake3::Hasher::new();
-            h.update(username.as_bytes());
-            h.update(b":");
-            h.update(password.as_bytes());
-            h.finalize().into()
-        };
+        let cache_key = auth_cache_key(tenant, username, password);
 
         // ── 2. Single-flight cache lookup ─────────────────────────────
         // Concurrent misses on the same credential coalesce into ONE
@@ -918,22 +965,30 @@ impl AppPasswordService {
         ip: Option<&str>,
         ua: Option<&str>,
     ) -> Result<CachedBasicAuthResult, DomainError> {
-        let user = self
-            .user_repo
-            .get_user_by_username(username)
-            .await
-            .map_err(|_| DomainError::unauthorized("Invalid username or app password"))?;
+        let secret = resolve_secret_form(password);
+        let audit_prefix = secret.as_ref().map(|(_, prefix)| prefix.as_str());
+
+        let user = match self.user_repo.get_user_by_username(username).await {
+            Ok(user) => user,
+            Err(e) => {
+                let reason = if e.kind == ErrorKind::NotFound {
+                    "unknown_user"
+                } else {
+                    "user_lookup_failed"
+                };
+                self.audit_rejected(username, audit_prefix, reason);
+                return Err(Self::invalid_credentials());
+            }
+        };
 
         if !user.is_active() {
-            return Err(DomainError::unauthorized(
-                "Invalid username or app password",
-            ));
+            self.audit_rejected(username, audit_prefix, "account_deactivated");
+            return Err(Self::invalid_credentials());
         }
 
-        let Some((verify_password, prefix)) = resolve_secret_form(password) else {
-            return Err(DomainError::unauthorized(
-                "Invalid username or app password",
-            ));
+        let Some((verify_password, prefix)) = secret else {
+            self.audit_rejected(username, None, "not_an_app_password");
+            return Err(Self::invalid_credentials());
         };
 
         // Use prefix-based lookup for efficiency (fewer Argon2id attempts)
@@ -943,9 +998,8 @@ impl AppPasswordService {
             .await?;
 
         if candidates.is_empty() {
-            return Err(DomainError::unauthorized(
-                "Invalid username or app password",
-            ));
+            self.audit_rejected(username, Some(&prefix), "unknown_app_password");
+            return Err(Self::invalid_credentials());
         }
 
         for ap in &candidates {
@@ -979,9 +1033,7 @@ impl AppPasswordService {
                 )
                 .is_err()
                 {
-                    return Err(DomainError::unauthorized(
-                        "Invalid username or app password",
-                    ));
+                    return Err(Self::invalid_credentials());
                 }
 
                 let _ = self.repo.touch_last_used(ap.id, ip, ua).await;
@@ -997,9 +1049,55 @@ impl AppPasswordService {
             }
         }
 
-        Err(DomainError::unauthorized(
-            "Invalid username or app password",
-        ))
+        self.audit_rejected(username, Some(&prefix), "bad_app_password");
+        Err(Self::invalid_credentials())
+    }
+
+    /// The one answer for every Basic-auth refusal, whatever the reason.
+    fn invalid_credentials() -> DomainError {
+        DomainError::unauthorized("Invalid username or app password")
+    }
+
+    /// Audit a refused app password, after the answer is decided.
+    ///
+    /// In multi-tenant mode, a credential this tenant does not know is
+    /// looked up across tenants first, so an operator can tell a client
+    /// pointed at the wrong hostname (or a credential being tried on one)
+    /// from a wrong password ([`tenant_context::audit_unseen`]).
+    ///
+    /// The secret's prefix is logged only where it matched a stored
+    /// credential. Otherwise it may be the first characters of the user's
+    /// ACCOUNT password, typed into a client by mistake.
+    fn audit_rejected(&self, username: &str, prefix: Option<&str>, reason: &'static str) {
+        let username = username.to_string();
+        let prefix = prefix.unwrap_or("").to_string();
+        let here = tenant_context::current();
+        let lookup = {
+            let may_be_foreign = matches!(reason, "unknown_user" | "unknown_app_password");
+            let repo = self.repo.clone();
+            let (username, prefix) = (username.clone(), prefix.clone());
+            async move {
+                if !may_be_foreign || prefix.is_empty() {
+                    return Ok(None);
+                }
+                repo.tenant_of_credential(&username, &prefix).await
+            }
+        };
+        tenant_context::audit_unseen(lookup, move |owner| {
+            let foreign = owner.filter(|t| Some(*t) != here);
+            let matched = foreign.is_some() || reason == "bad_app_password";
+            tracing::info!(
+                target: "audit",
+                event = "auth.login_rejected",
+                reason = if foreign.is_some() { "credential_of_other_tenant" } else { reason },
+                origin = "app_password",
+                attempted_username = %username,
+                prefix = %if matched { prefix.as_str() } else { "" },
+                request_tenant = %here.map(|t| t.to_string()).unwrap_or_default(),
+                credential_tenant = %foreign.map(|t| t.to_string()).unwrap_or_default(),
+                "👮🏻‍♂️ app-password request refused",
+            );
+        });
     }
 
     // ========================================================================
@@ -1169,6 +1267,20 @@ fn resolve_secret_form(password: &str) -> Option<(String, String)> {
         .map(|prefix| (normalized, prefix))
 }
 
+/// The key a verified credential is cached under.
+///
+/// The tenant comes first: the same username and secret presented on
+/// another tenant's hostname must miss, go to the database, and be refused
+/// there.
+fn auth_cache_key(tenant: TenantId, username: &str, password: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(tenant.as_uuid().as_bytes());
+    h.update(username.as_bytes());
+    h.update(b":");
+    h.update(password.as_bytes());
+    h.finalize().into()
+}
+
 /// Generate a Nextcloud-format app password: `XXXXX-XXXXX-XXXXX-XXXXX-XXXXX`
 /// using rejection sampling to avoid modulo bias.
 fn generate_nc_app_password() -> String {
@@ -1254,6 +1366,19 @@ mod tests {
             granted,
             "stored `{stored}` did not read back as the set that was minted"
         );
+    }
+
+    /// The reason Basic auth was refused outright in multi-tenant mode: the
+    /// cache was keyed by the credential alone, so an app password verified
+    /// on tenant A's hostname authenticated on tenant B's for the next five
+    /// minutes without the database being asked.
+    #[test]
+    fn a_verified_credential_is_cached_for_its_own_tenant_only() {
+        let a = TenantId(Uuid::from_u128(1));
+        let b = TenantId(Uuid::from_u128(2));
+        let key = auth_cache_key(a, "alice", "ABCDE-FGHIJ");
+        assert_eq!(key, auth_cache_key(a, "alice", "ABCDE-FGHIJ"));
+        assert_ne!(key, auth_cache_key(b, "alice", "ABCDE-FGHIJ"));
     }
 
     #[test]

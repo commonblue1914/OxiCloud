@@ -7,6 +7,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::application::services::nextcloud_login_flow_service::LoginFlowError;
 use crate::common::di::AppState;
 
 // Home identification is via `position_of_user_home_root_folder` from
@@ -24,7 +25,10 @@ pub async fn handle_login_initiate(
         None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
 
-    let base_url = state.core.config.base_url();
+    // The hostname the client is pairing on, in multi-tenant mode: the
+    // login page, the poll endpoint and the server it is told to sync with
+    // must all be its own tenant's.
+    let base_url = crate::common::tenant_context::base_url_here(&state.core.config.base_url());
     // **The only request in this flow that comes from the CLIENT.** Every
     // later one comes from the browser it launches, so this is the sole
     // chance to learn what is actually pairing — `mirall`,
@@ -56,15 +60,19 @@ pub async fn handle_login_initiate(
 
     let flow = match nextcloud.login_flow.initiate(&base_url, client_ua) {
         Ok(flow) => flow,
-        Err(_) => {
+        Err(LoginFlowError::TooManyPendingFlows) => {
             tracing::warn!("Login Flow v2: too many pending flows, rejecting");
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
+        Err(LoginFlowError::NoTenant) => {
+            tracing::error!("Login Flow v2: request without a tenant, rejecting");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
     };
 
+    // Not the login URL: its last segment is the flow's token.
     tracing::info!(
         base_url = %base_url,
-        login_url = %flow.login_url,
         poll_endpoint = %flow.poll_endpoint,
         "Login Flow v2 initiated"
     );
@@ -95,8 +103,10 @@ pub async fn handle_login_poll(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("(none)");
 
+    // Never the body: it is the poll token, and whoever holds that can
+    // collect the app password.
     tracing::debug!(
-        body = %body,
+        body_len = body.len(),
         content_type = %content_type,
         query_has_token = query.contains_key("token"),
         "Login Flow v2 poll request"
@@ -118,7 +128,7 @@ pub async fn handle_login_poll(
         Some(token) => token,
         None => {
             tracing::warn!(
-                body = %body,
+                body_len = body.len(),
                 content_type = %content_type,
                 "Login Flow v2 poll: could not extract token from body, JSON, or query"
             );
@@ -278,6 +288,13 @@ pub async fn mint_for_flow(
         )
     })?;
 
+    // Checked before the mint, not only by `complete` after it: a token
+    // that is unknown here (expired, or another tenant's flow) must not
+    // leave a live credential behind that nobody collects.
+    if !login_flow.flow_exists(token) {
+        return Ok(None);
+    }
+
     let (_id, app_password) = nextcloud
         .app_passwords
         .create_nc(user_id, label, scopes)
@@ -290,7 +307,7 @@ pub async fn mint_for_flow(
         None => username.to_string(),
     };
 
-    let base_url = state.core.config.base_url();
+    let base_url = crate::common::tenant_context::base_url_here(&state.core.config.base_url());
     if !login_flow.complete(token, &login_name, &base_url, &app_password) {
         return Ok(None);
     }

@@ -5954,7 +5954,9 @@ impl AppConfig {
     /// Multi-tenant mode switches off every feature that runs background
     /// work or keeps an index not yet tenant-aware (search indexer, media
     /// and face workers, collaborative editing, the message bus, external
-    /// mounts, WOPI and the sync protocols). The HTTP surface is gated
+    /// mounts, WOPI, calendars and contacts). WebDAV and the NextCloud
+    /// surface stay as the operator set them: M2 phase E isolated them.
+    /// The HTTP surface is gated
     /// separately, deny-by-default, by `interfaces::middleware::tenant`;
     /// this keeps their WORKERS from running against no tenant. Each one
     /// forced off is logged, so an operator who set it sees why it is off.
@@ -5980,15 +5982,12 @@ impl AppConfig {
         off!(f.enable_faces, "faces");
         off!(f.enable_video_thumbnails, "video_thumbnails");
         off!(f.enable_external_mounts, "external_mounts");
-        off!(f.enable_webdav, "webdav");
         off!(f.enable_caldav, "caldav");
         off!(f.enable_carddav, "carddav");
         off!(f.enable_calendars, "calendars");
-        off!(f.enable_nextcloud, "nextcloud");
         off!(f.enable_message_bus, "message_bus");
         off!(f.enable_markdown_collab, "markdown_collab");
         off!(self.wopi.enabled, "wopi");
-        self.nextcloud.enabled = false;
         if !forced.is_empty() {
             tracing::warn!(
                 target: "audit",
@@ -6108,6 +6107,32 @@ static TEST_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M2 phase E: the file sync surfaces are the operator's choice in
+    /// multi-tenant mode; the ones that still keep an index or a worker
+    /// without a tenant stay off whatever the operator set.
+    #[test]
+    fn multi_tenant_mode_keeps_file_sync_and_forces_the_rest_off() {
+        let mut config = AppConfig::default();
+        config.features.enable_webdav = true;
+        config.features.enable_nextcloud = true;
+        config.nextcloud.enabled = true;
+        config.features.enable_caldav = true;
+        config.features.enable_carddav = true;
+        config.features.enable_calendars = true;
+        config.features.enable_search = true;
+        config.wopi.enabled = true;
+        config.tenancy.multi_tenant = true;
+        config.apply_multi_tenant_feature_limits();
+        assert!(config.features.enable_webdav);
+        assert!(config.features.enable_nextcloud);
+        assert!(config.nextcloud.enabled);
+        assert!(!config.features.enable_caldav);
+        assert!(!config.features.enable_carddav);
+        assert!(!config.features.enable_calendars);
+        assert!(!config.features.enable_search);
+        assert!(!config.wopi.enabled);
+    }
 
     /// Optional URL knobs: unset and empty both mean "derive", a trailing
     /// slash is trimmed so callers can glue paths on directly.

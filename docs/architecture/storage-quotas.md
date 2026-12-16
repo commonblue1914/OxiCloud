@@ -67,6 +67,9 @@ migration `20261208000000_tenant_quotas.sql`.
 - **Who sees it:** the tenant's own administrators,
   `GET /api/admin/tenant/storage` — quota, used, version and current
   bytes, and what is still available. Plain users get 403.
+- **Clients see it too:** `quota-available-bytes` over WebDAV and `free`
+  in the Nextcloud user's `quota` are the smallest of the drive's, the
+  user's and the tenant's room.
 - **The gate counts current content only** (`used - version bytes`), on
   every door the user and drive gates already guard (upload, chunked,
   delta and by-hash uploads, growth on save, copy, trash restore): the
@@ -74,7 +77,9 @@ migration `20261208000000_tenant_quotas.sql`.
   Checked last, so a refusal names the narrowest limit. Refused writes
   get 507 `QuotaExceeded` ("Your organization's storage quota is full" —
   no figures, the totals are the organisation's) and audit
-  `tenancy.quota_exceeded`, reason `tenant_quota`.
+  `tenancy.quota_exceeded`, reason `tenant_quota`. A refusal by the
+  narrower limits is audited as `storage.quota_exceeded`, reasons
+  `user_quota` and `drive_quota`.
 - **History gives way, as for the other quotas:** once a write lands and
   the tenant stores more than its quota, `storage.tenant_quota_prune`
   deletes the tenant's **oldest versions across all its drives** until it

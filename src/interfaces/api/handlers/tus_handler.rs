@@ -98,7 +98,7 @@ fn bad_request(message: impl Into<String>) -> Response {
     tus(AppError::bad_request(message).into_response())
 }
 
-fn tus_error(e: ResumableError) -> Response {
+pub(crate) fn tus_error(e: ResumableError) -> Response {
     match e {
         ResumableError::Domain(e) => tus(AppError::from(e).into_response()),
         ResumableError::OffsetMismatch { current } => {
@@ -180,7 +180,7 @@ fn require_version(headers: &HeaderMap) -> Result<(), Response> {
 }
 
 #[allow(clippy::result_large_err)]
-fn service(state: &AppState) -> Result<Arc<ResumableUploadService>, Response> {
+pub(crate) fn service(state: &AppState) -> Result<Arc<ResumableUploadService>, Response> {
     state
         .applications
         .resumable_upload_service
@@ -191,7 +191,7 @@ fn service(state: &AppState) -> Result<Arc<ResumableUploadService>, Response> {
 }
 
 #[allow(clippy::result_large_err)]
-fn parse_id(raw: &str) -> Result<Uuid, Response> {
+pub(crate) fn parse_id(raw: &str) -> Result<Uuid, Response> {
     // Not a UUID = not an upload: the same answer as an unknown id.
     Uuid::parse_str(raw).map_err(|_| {
         tracing::info!(
@@ -234,8 +234,33 @@ fn clean_hash(raw: &str) -> Option<String> {
     (!h.is_empty() && h != "*").then(|| h.to_ascii_lowercase())
 }
 
+/// Where an upload goes when the URL says so instead of the metadata: a
+/// creation POSTed to a WebDAV folder (`interfaces/nextcloud/tus_handler.rs`).
+pub(crate) struct UploadPlace {
+    pub target: UploadTarget,
+    /// The content the client's `If-Match` named, as a full hash.
+    pub base_hash: Option<String>,
+    /// The upload's URL is this, `/`, and its id.
+    pub url_prefix: String,
+}
+
+/// The `filename` a creation declares, if its metadata parses.
+pub(crate) fn declared_filename(headers: &HeaderMap) -> Option<String> {
+    let meta = parse_metadata(header_str(headers, &H_UPLOAD_METADATA)?).ok()?;
+    meta.get("filename").or_else(|| meta.get("name")).cloned()
+}
+
+/// Whether a request speaks tus, on a URL that also answers WebDAV.
+pub(crate) fn is_tus(headers: &HeaderMap) -> bool {
+    headers.contains_key(&H_TUS_RESUMABLE)
+}
+
 #[allow(clippy::result_large_err)]
-fn new_upload(headers: &HeaderMap, caller: &AuthUser) -> Result<NewUpload, Response> {
+fn new_upload(
+    headers: &HeaderMap,
+    caller: &AuthUser,
+    place: Option<&UploadPlace>,
+) -> Result<NewUpload, Response> {
     if headers.contains_key(&H_UPLOAD_DEFER_LENGTH) {
         return Err(bad_request(
             "Upload-Defer-Length is not supported: send Upload-Length",
@@ -264,9 +289,15 @@ fn new_upload(headers: &HeaderMap, caller: &AuthUser) -> Result<NewUpload, Respo
                 .map_err(|_| bad_request(format!("Upload-Metadata: {key} is not a UUID"))),
         }
     };
-    let target = match (uuid_of("folder_id")?, uuid_of("file_id")?) {
-        (Some(folder), None) => UploadTarget::Folder(folder),
-        (None, Some(file)) => UploadTarget::File(file),
+    let target = match (place, uuid_of("folder_id")?, uuid_of("file_id")?) {
+        (Some(place), None, None) => place.target,
+        (None, Some(folder), None) => UploadTarget::Folder(folder),
+        (None, None, Some(file)) => UploadTarget::File(file),
+        (Some(_), ..) => {
+            return Err(bad_request(
+                "Upload-Metadata: folder_id and file_id do not apply here, the URL names the folder",
+            ));
+        }
         _ => {
             return Err(bad_request(
                 "Upload-Metadata: exactly one of folder_id (new file) or file_id (new version) is required",
@@ -319,10 +350,13 @@ fn new_upload(headers: &HeaderMap, caller: &AuthUser) -> Result<NewUpload, Respo
         Some(v) => v.parse::<StalePolicy>().map_err(bad_request)?,
         None => StalePolicy::Fail,
     };
-    let base_hash = get(&["base_hash"])
-        .as_deref()
-        .and_then(clean_hash)
-        .or_else(|| header_str(headers, &header::IF_MATCH).and_then(clean_hash));
+    let base_hash = match place {
+        Some(place) => place.base_hash.clone(),
+        None => get(&["base_hash"])
+            .as_deref()
+            .and_then(clean_hash)
+            .or_else(|| header_str(headers, &header::IF_MATCH).and_then(clean_hash)),
+    };
 
     Ok(NewUpload {
         target,
@@ -667,6 +701,18 @@ pub async fn tus_create(
     headers: HeaderMap,
     request: Request,
 ) -> Response {
+    create_upload(state, auth_user, headers, request, None).await
+}
+
+/// Creation, whichever door it came through. `place` is `None` for
+/// `/api/uploads/tus`, where the metadata names the target.
+pub(crate) async fn create_upload(
+    state: Arc<AppState>,
+    auth_user: AuthUser,
+    headers: HeaderMap,
+    request: Request,
+    place: Option<UploadPlace>,
+) -> Response {
     if let Err(r) = require_version(&headers) {
         return r;
     }
@@ -679,7 +725,7 @@ pub async fn tus_create(
         Ok(c) => c,
         Err(r) => return r,
     };
-    let new = match new_upload(&headers, &auth_user) {
+    let new = match new_upload(&headers, &auth_user, place.as_ref()) {
         Ok(n) => n,
         Err(r) => return r,
     };
@@ -724,7 +770,8 @@ pub async fn tus_create(
         }
     }
 
-    let location = format!("{TUS_PATH}/{id}");
+    let prefix = place.as_ref().map_or(TUS_PATH, |p| p.url_prefix.as_str());
+    let location = format!("{prefix}/{id}");
     let mut resp = match failure {
         Some(r) => r,
         None => tus(StatusCode::CREATED.into_response()),

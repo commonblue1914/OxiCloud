@@ -16,6 +16,7 @@
 //! 3. **After successful login** → call [`LoginLockoutService::record_success`]
 //!    to reset the counter.
 
+use crate::common::tenant_context;
 use moka::sync::Cache;
 use std::time::Duration;
 
@@ -75,7 +76,7 @@ impl LoginLockoutService {
         // ~all traffic, so the fast branch covers it; the rare non-ASCII branch
         // keeps `str::to_lowercase` for exact Unicode (e.g. final-sigma)
         // semantics. Byte-identical key either way (benches/ROUND29.md §D).
-        if username.is_ascii() {
+        let mut key = if username.is_ascii() {
             let mut k = String::with_capacity(username.len() + 1 + client_ip.len());
             for &b in username.as_bytes() {
                 k.push(b.to_ascii_lowercase() as char);
@@ -85,7 +86,20 @@ impl LoginLockoutService {
             k
         } else {
             format!("{}|{}", username.to_lowercase(), client_ip)
+        };
+        // `alice` is a different account on each tenant's hostname, so
+        // failures on one must not lock (nor a success reset) the namesake
+        // on another. The default tenant, which is every single-tenant
+        // server, keeps the plain key.
+        match tenant_context::current() {
+            Some(tenant) if tenant.is_default() => {}
+            Some(tenant) => {
+                key.push('|');
+                key.push_str(&tenant.to_string());
+            }
+            None => key.push_str("|no-tenant"),
         }
+        key
     }
 
     /// Check whether the (account, IP) pair is currently locked.
@@ -165,6 +179,24 @@ mod tests {
         svc.record_failure("bob", IP1);
         svc.record_failure("bob", IP1);
         assert!(svc.check("bob", IP1).is_err());
+    }
+
+    /// `bob` on tenant A and `bob` on tenant B are two accounts: without
+    /// the tenant in the key, five wrong passwords on A's hostname locked
+    /// B's `bob` out from the same address (an office NAT).
+    #[test]
+    fn a_lockout_stays_inside_its_tenant() {
+        use crate::domain::entities::tenant::TenantId;
+        let svc = LoginLockoutService::new(1, 60, 100);
+        let a = TenantId(uuid::Uuid::from_u128(1));
+        let b = TenantId(uuid::Uuid::from_u128(2));
+        tenant_context::sync_scope(a, || svc.record_failure("bob", IP1));
+        assert!(tenant_context::sync_scope(a, || svc.check("bob", IP1)).is_err());
+        assert!(tenant_context::sync_scope(b, || svc.check("bob", IP1)).is_ok());
+        assert!(svc.check("bob", IP1).is_ok(), "the default tenant's bob");
+        // A success on B does not clear A's count.
+        tenant_context::sync_scope(b, || svc.record_success("bob", IP1));
+        assert!(tenant_context::sync_scope(a, || svc.check("bob", IP1)).is_err());
     }
 
     #[test]

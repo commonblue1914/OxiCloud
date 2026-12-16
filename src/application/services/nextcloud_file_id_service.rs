@@ -5,12 +5,40 @@ use moka::future::Cache;
 use uuid::Uuid;
 
 use crate::common::errors::{DomainError, ErrorKind, Result};
+use crate::common::tenant_context;
 use crate::infrastructure::repositories::pg::NextcloudObjectIdRepository;
 
 /// Capacity of the in-memory UUID→numeric-id cache. The mapping is immutable
 /// once created, so a warm entry never goes stale and eviction only costs a
 /// re-query; ~100k entries is a few MB.
 const ID_CACHE_CAPACITY: u64 = 100_000;
+
+/// An id from a NextCloud request that did not resolve for its caller.
+#[derive(Debug, Clone, Copy)]
+pub enum RefusedId {
+    /// The numeric `oc:fileid`.
+    Numeric(i64),
+    /// A file or folder UUID (trash item, drive marker).
+    Object(Uuid),
+    /// Not an id at all. Never logged verbatim.
+    Malformed,
+}
+
+impl std::fmt::Display for RefusedId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RefusedId::Numeric(id) => id.fmt(f),
+            RefusedId::Object(id) => id.fmt(f),
+            RefusedId::Malformed => f.write_str("malformed"),
+        }
+    }
+}
+
+impl From<&str> for RefusedId {
+    fn from(raw: &str) -> Self {
+        Uuid::parse_str(raw).map_or(Self::Malformed, Self::Object)
+    }
+}
 
 #[derive(Clone)]
 pub struct NextcloudFileIdService {
@@ -95,6 +123,42 @@ impl NextcloudFileIdService {
         self.repo.as_ref().ok_or_else(|| {
             DomainError::internal_error("NextcloudFileId", "Repository not initialized")
         })
+    }
+
+    /// Audit an id a NextCloud client named and this request could not
+    /// use. The client gets the same answer whatever the reason; the log
+    /// says whether the id is nobody's (`unknown_object`), is in this
+    /// tenant but closed to the caller (`not_accessible`), or belongs to
+    /// another tenant (`object_of_other_tenant`).
+    pub fn audit_refused(&self, caller_id: Uuid, door: &'static str, id: RefusedId) {
+        let here = tenant_context::current();
+        let repo = self.repo.clone();
+        let lookup = async move {
+            let Some(repo) = repo else { return Ok(None) };
+            match id {
+                RefusedId::Numeric(nc_id) => repo.tenant_of_nc_id(nc_id).await,
+                RefusedId::Object(object_id) => repo.tenant_of_object(object_id).await,
+                RefusedId::Malformed => Ok(None),
+            }
+        };
+        tenant_context::audit_unseen(lookup, move |owner| {
+            let reason = match owner {
+                None => "unknown_object",
+                owner if owner == here => "not_accessible",
+                Some(_) => "object_of_other_tenant",
+            };
+            tracing::info!(
+                target: "audit",
+                event = "nc.object_rejected",
+                reason = reason,
+                door = door,
+                caller_id = %caller_id,
+                object = %id,
+                request_tenant = %here.map(|t| t.to_string()).unwrap_or_default(),
+                object_tenant = %owner.map(|t| t.to_string()).unwrap_or_default(),
+                "👮🏻‍♂️ NextCloud request for an object it may not have",
+            );
+        });
     }
 
     /// Get the OxiCloud file UUID from a Nextcloud numeric ID.

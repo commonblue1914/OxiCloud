@@ -235,6 +235,11 @@ impl AppServiceFactory {
             ),
         );
 
+        let nextcloud_chunk_sessions = Arc::new(NextcloudChunkedUploadService::new(
+            &chunk_root,
+            std::path::Path::new(&self.storage_path),
+        ));
+
         // Image transcoding service for automatic WebP conversion
         let image_transcode_service = Arc::new(
             crate::infrastructure::services::image_transcode_service::ImageTranscodeService::new(
@@ -708,6 +713,7 @@ impl AppServiceFactory {
             media_metadata_service,
             chunked_upload_service,
             resumable_part_store,
+            nextcloud_chunk_sessions,
             image_transcode_service,
             blob_handler,
             zip_service: None, // Placeholder - replaced after app services init
@@ -1894,7 +1900,8 @@ impl AppServiceFactory {
                     crate::infrastructure::repositories::pg::resumable_upload_pg_repository::ResumableUploadPgRepository::new(maintenance_pool.clone()),
                 ),
                 core.resumable_part_store.clone(),
-            ),
+            )
+            .with_chunk_sessions(core.nextcloud_chunk_sessions.clone()),
         )
         .register_recoverable_job(
             &core.job_registry,
@@ -2832,20 +2839,6 @@ impl AppServiceFactory {
 
         // Nextcloud compatibility services
         if self.config.nextcloud.enabled {
-            // NC chunked-upload sessions root. Honour `OXICLOUD_CHUNK_DIR`
-            // (same env var that the REST chunked service uses) so a single
-            // value covers both surfaces and they stay co-located on one
-            // filesystem; fall back to `{storage_path}/.uploads/` to match
-            // the legacy layout.
-            let chunk_root = self
-                .config
-                .storage
-                .chunk_dir
-                .clone()
-                .unwrap_or_else(|| self.storage_path.join(".uploads"));
-            let chunk_base = chunk_root.join("nextcloud");
-            let chunked_uploads = Arc::new(NextcloudChunkedUploadService::new(chunk_base));
-
             let file_id_repo = Arc::new(
                 crate::infrastructure::repositories::pg::NextcloudObjectIdRepository::new(
                     pool.clone(),
@@ -2864,7 +2857,7 @@ impl AppServiceFactory {
                     .clone()
                     .expect("AppPasswordService must be available when NC is enabled"),
                 file_ids,
-                chunked_uploads,
+                chunked_uploads: core.nextcloud_chunk_sessions.clone(),
             });
         }
 
@@ -4420,6 +4413,8 @@ pub struct CoreServices {
     /// Part files of unfinished resumable (tus) uploads, per tenant.
     pub resumable_part_store:
         Arc<crate::infrastructure::services::resumable_upload_parts::ResumablePartStore>,
+    /// Unfinished NextCloud chunked uploads, per tenant.
+    pub nextcloud_chunk_sessions: Arc<NextcloudChunkedUploadService>,
     pub image_transcode_service: Arc<ImageTranscodeService>,
     pub blob_handler: Arc<BlobHandler>,
     pub zip_service: Option<Arc<ZipService>>,
@@ -4988,7 +4983,27 @@ impl AppState {
     /// rather than disclose a made-up value. Any lookup failure (quota
     /// subsystem disabled, drive gone) is treated the same way: quota is
     /// silently omitted rather than failing the whole PROPFIND.
+    ///
+    /// In multi-tenant mode `available` is also bounded by what the
+    /// tenant's quota leaves, so a client is not told of room that a write
+    /// would be refused.
     pub async fn resolve_webdav_quota(
+        &self,
+        user_id: Uuid,
+        drive_id: Uuid,
+    ) -> Option<(i64, Option<i64>)> {
+        let (used, available) = self.drive_or_user_quota(user_id, drive_id).await?;
+        let room = self
+            .storage_usage_service
+            .as_ref()?
+            .tenant_quota_room()
+            .await;
+        // `Option`'s own order puts `None` first, and here it means "no
+        // limit".
+        Some((used, available.into_iter().chain(room).min()))
+    }
+
+    async fn drive_or_user_quota(
         &self,
         user_id: Uuid,
         drive_id: Uuid,

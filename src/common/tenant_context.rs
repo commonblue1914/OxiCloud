@@ -35,6 +35,7 @@
 //! [`spawn`] to carry the caller's tenant into the new task.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::domain::entities::tenant::{DEFAULT_TENANT_ID, TenantId};
@@ -42,6 +43,7 @@ use crate::domain::entities::tenant::{DEFAULT_TENANT_ID, TenantId};
 tokio::task_local! {
     static CURRENT_TENANT: TenantId;
     static PLATFORM_SCOPE: ();
+    static REQUEST_AUTHORITY: Arc<str>;
 }
 
 /// The connection setting for [`platform_scope`]. Never produced by a
@@ -153,6 +155,73 @@ pub async fn scope<F: Future>(tenant: TenantId, fut: F) -> F::Output {
     CURRENT_TENANT.scope(tenant, fut).await
 }
 
+/// [`scope`] for an HTTP request: also remembers the `host[:port]` the
+/// tenant was resolved from, for [`base_url_here`]. Only the tenant layer
+/// calls it; the authority is one of the tenant's registered hostnames by
+/// construction.
+pub async fn request_scope<F: Future>(tenant: TenantId, authority: &str, fut: F) -> F::Output {
+    REQUEST_AUTHORITY
+        .scope(Arc::from(authority), scope(tenant, fut))
+        .await
+}
+
+/// The `host[:port]` the current request was routed to its tenant by.
+/// `None` outside a request, and always in single-tenant mode, where the
+/// tenant layer is not installed.
+pub fn request_authority() -> Option<Arc<str>> {
+    REQUEST_AUTHORITY.try_with(Arc::clone).ok()
+}
+
+/// The public base URL to hand to a client of the current request.
+///
+/// `instance` is `AppConfig::base_url()`. A multi-tenant server has no one
+/// base URL: a client that pairs on tenant A's hostname must be sent back
+/// to that hostname, so the scheme and path are kept and the authority is
+/// the request's own. Single-tenant, and outside a request: `instance`
+/// unchanged.
+pub fn base_url_here(instance: &str) -> String {
+    match request_authority() {
+        Some(authority) if is_multi_tenant() => rebase_url(instance, &authority),
+        _ => instance.to_string(),
+    }
+}
+
+fn rebase_url(instance: &str, authority: &str) -> String {
+    let (scheme, rest) = instance.split_once("://").unwrap_or(("http", instance));
+    let path = rest.find('/').map_or("", |at| &rest[at..]);
+    format!("{scheme}://{authority}{path}")
+}
+
+/// Audit an id that the current tenant does not have, saying whether
+/// ANOTHER tenant has it.
+///
+/// `owner` is the one deliberate cross-tenant read: it runs detached, in a
+/// platform scope, after the caller has decided its answer, so it can
+/// change neither the response nor its timing, and all it returns is a
+/// tenant id for the log. `emit` writes the audit line. Single-tenant mode
+/// skips the lookup: there is no other tenant to name.
+pub fn audit_unseen<F, E>(owner: F, emit: E)
+where
+    F: Future<Output = Result<Option<uuid::Uuid>, crate::common::errors::DomainError>>
+        + Send
+        + 'static,
+    E: FnOnce(Option<TenantId>) + Send + 'static,
+{
+    if !is_multi_tenant() {
+        emit(None);
+        return;
+    }
+    // Plain `tokio::spawn`, NOT [`spawn`]: the task must leave the
+    // request's tenant scope for the platform scope to apply.
+    tokio::spawn(platform_scope(async move {
+        let owner = owner.await.unwrap_or_else(|e| {
+            tracing::warn!("could not look up the tenant of a refused id: {e}");
+            None
+        });
+        emit(owner.map(TenantId));
+    }));
+}
+
 /// Run a synchronous closure for `tenant` — used to poll a response body
 /// that outlives the handler's async scope.
 pub fn sync_scope<R>(tenant: TenantId, f: impl FnOnce() -> R) -> R {
@@ -226,6 +295,28 @@ mod tests {
         assert_eq!(platform_scope(async { resolve(true) }).await, None);
         assert!(platform_scope(async { in_platform_scope() }).await);
         assert!(!in_platform_scope());
+    }
+
+    /// A client that pairs on a tenant's hostname must be told that
+    /// hostname: the instance's own base URL would send tenant A's client
+    /// to whichever tenant the operator's URL resolves to.
+    #[tokio::test]
+    async fn a_base_url_is_rebuilt_on_the_requests_authority() {
+        assert_eq!(
+            rebase_url("https://cloud.example.com/oxi", "a.example.com"),
+            "https://a.example.com/oxi"
+        );
+        assert_eq!(
+            rebase_url("http://127.0.0.1:8086", "a.test:8193"),
+            "http://a.test:8193"
+        );
+        assert_eq!(request_authority(), None);
+        let seen = request_scope(DEFAULT_TENANT_ID, "a.test:8193", async {
+            (request_authority(), resolve(true))
+        })
+        .await;
+        assert_eq!(seen.0.as_deref(), Some("a.test:8193"));
+        assert_eq!(seen.1, Some(DEFAULT_TENANT_ID));
     }
 
     /// `tokio::spawn` drops the task-local; `spawn` carries it.

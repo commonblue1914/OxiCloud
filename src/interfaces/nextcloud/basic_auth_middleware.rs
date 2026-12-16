@@ -143,8 +143,16 @@ pub async fn basic_auth_middleware(
             NextcloudAuthError::Unauthorized
         })?;
 
-    let (raw_username, password) =
-        parse_basic_auth(auth_header).ok_or(NextcloudAuthError::Unauthorized)?;
+    let (raw_username, password) = parse_basic_auth(auth_header).ok_or_else(|| {
+        tracing::info!(
+            target: "audit",
+            event = "auth.nc_basic_rejected",
+            reason = "malformed_header",
+            client_ip = %client_ip,
+            "👮🏻‍♂️ NC Basic auth refused: the Authorization header is not a Basic credential",
+        );
+        NextcloudAuthError::Unauthorized
+    })?;
 
     // Canonicalise the whole Basic-Auth username to lowercase.
     //
@@ -181,16 +189,24 @@ pub async fn basic_auth_middleware(
     // (benches/ROUND29.md §E).
     let (username, drive_marker): (&str, Option<&str>) = match raw_username.split_once('~') {
         Some(("", _)) => {
-            tracing::warn!(
-                "[NC] 401 malformed composite username (empty prefix): {}",
-                raw_username
+            tracing::info!(
+                target: "audit",
+                event = "auth.nc_basic_rejected",
+                reason = "malformed_username",
+                attempted_username = %raw_username,
+                client_ip = %client_ip,
+                "👮🏻‍♂️ NC Basic auth refused: no user name before the drive marker",
             );
             return Err(NextcloudAuthError::Unauthorized);
         }
         Some((_, "")) => {
-            tracing::warn!(
-                "[NC] 401 malformed composite username (empty marker): {}",
-                raw_username
+            tracing::info!(
+                target: "audit",
+                event = "auth.nc_basic_rejected",
+                reason = "malformed_username",
+                attempted_username = %raw_username,
+                client_ip = %client_ip,
+                "👮🏻‍♂️ NC Basic auth refused: no drive marker after the user name",
             );
             return Err(NextcloudAuthError::Unauthorized);
         }
@@ -204,11 +220,14 @@ pub async fn basic_auth_middleware(
     if let Some(auth_svc) = state.auth_service.as_ref()
         && let Err(secs) = auth_svc.login_lockout.check(username, &client_ip)
     {
-        tracing::warn!(
-            username = %username,
+        tracing::info!(
+            target: "audit",
+            event = "auth.nc_basic_rejected",
+            reason = "account_locked",
+            attempted_username = %username,
             client_ip = %client_ip,
             lockout_remaining_secs = secs,
-            "[NC] Account locked, too many failed attempts from this IP"
+            "👮🏻‍♂️ NC Basic auth refused — too many failed attempts from this IP",
         );
         return Err(NextcloudAuthError::Unauthorized);
     }
@@ -410,11 +429,26 @@ pub async fn basic_auth_middleware(
                     .map(Arc::new),
             };
             if chroot.is_none() {
-                tracing::warn!(
-                    "[NC] 404 chroot not resolvable: user={} marker={:?}",
-                    current_user.username,
-                    drive_marker
+                tracing::info!(
+                    target: "audit",
+                    event = "auth.nc_basic_rejected",
+                    reason = if drive_marker.is_some() {
+                        "drive_not_accessible"
+                    } else {
+                        "no_default_drive"
+                    },
+                    user_id = %current_user.id,
+                    "👮🏻‍♂️ NC Basic auth refused — the drive this credential names is not the caller's to sync",
                 );
+                // The marker is a folder id the client typed, so it can
+                // name another user's drive or another tenant's.
+                if let Some(marker) = drive_marker {
+                    nextcloud.file_ids.audit_refused(
+                        current_user.id,
+                        "drive_marker",
+                        marker.into(),
+                    );
+                }
                 return Err(NextcloudAuthError::Unauthorized);
             }
 

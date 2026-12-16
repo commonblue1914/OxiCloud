@@ -12,7 +12,9 @@ use crate::application::dtos::search_dto::SearchCriteriaDto;
 use crate::application::ports::inbound::SearchUseCase;
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::common::di::AppState;
+use crate::common::tenant_context;
 use crate::domain::entities::user::UserRole;
+use crate::interfaces::api::handlers::tus_handler::{TUS_EXTENSIONS, TUS_VERSION};
 use crate::interfaces::middleware::auth::AuthUser;
 
 /// Build an OCS success response with the given statuscode and data.
@@ -45,7 +47,9 @@ pub async fn handle_capabilities_v2(State(state): State<Arc<AppState>>) -> Respo
     capabilities_response(&state, 2)
 }
 
-/// Pre-serialized capabilities bodies, `[v1, v2]`. The payload is
+/// Pre-serialized capabilities bodies, `[v1, v2]`, for single-tenant
+/// mode. (In multi-tenant mode the base URL is the tenant's own hostname,
+/// so the body is built per request.) The payload is
 /// process-invariant (pure config: base URL + emulated NC version), yet
 /// every desktop/mobile client polls it periodically — the old handler
 /// re-built the ~40-node `json!` tree, re-read `OXICLOUD_BASE_URL` from
@@ -54,25 +58,32 @@ pub async fn handle_capabilities_v2(State(state): State<Arc<AppState>>) -> Respo
 static CAPABILITIES_BODIES: std::sync::OnceLock<[bytes::Bytes; 2]> = std::sync::OnceLock::new();
 
 fn capabilities_response(state: &AppState, ocs_version: u8) -> Response {
-    let bodies = CAPABILITIES_BODIES.get_or_init(|| {
-        let base_url = state.core.config.base_url();
-        let emulated = state.core.config.nextcloud.emulated_version;
-        let version_string = state.core.config.nextcloud.version_string();
-        let max_chunk_size = advertised_max_chunk_size(&state.core.config.storage);
-        [1u8, 2u8].map(|v| {
-            bytes::Bytes::from(
-                serde_json::to_vec(&capabilities_payload(
-                    &base_url,
-                    emulated,
-                    &version_string,
-                    max_chunk_size,
-                    v,
-                ))
-                .expect("static capabilities JSON serializes"),
-            )
-        })
-    });
-    let body = bodies[usize::from(ocs_version != 1)].clone();
+    let config = &state.core.config;
+    let build = |base_url: &str, v: u8| {
+        bytes::Bytes::from(
+            serde_json::to_vec(&capabilities_payload(
+                base_url,
+                config.nextcloud.emulated_version,
+                &config.nextcloud.version_string(),
+                advertised_max_chunk_size(&config.storage),
+                state.applications.file_version_service.is_some(),
+                v,
+            ))
+            .expect("static capabilities JSON serializes"),
+        )
+    };
+    let body = if tenant_context::is_multi_tenant() {
+        build(
+            &tenant_context::base_url_here(&config.base_url()),
+            ocs_version,
+        )
+    } else {
+        let bodies = CAPABILITIES_BODIES.get_or_init(|| {
+            let base_url = config.base_url();
+            [1u8, 2u8].map(|v| build(&base_url, v))
+        });
+        bodies[usize::from(ocs_version != 1)].clone()
+    };
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
         body,
@@ -80,24 +91,40 @@ fn capabilities_response(state: &AppState, ocs_version: u8) -> Response {
         .into_response()
 }
 
+/// A user's `quota` object. Zeroes when quotas are off or unreadable.
+async fn user_quota(state: &AppState, user_id: uuid::Uuid) -> serde_json::Value {
+    let Some(service) = state.storage_usage_service.as_ref() else {
+        return quota_json(0, 0, None);
+    };
+    let (used, quota) = service
+        .get_user_storage_info(user_id)
+        .await
+        .unwrap_or((0, 0));
+    quota_json(used, quota, service.tenant_quota_room().await)
+}
+
+/// `room` is what the tenant's quota leaves. Where that is less than the
+/// user's own, the total shrinks to what they can actually reach, as
+/// NextCloud does when a disk is smaller than a quota.
+fn quota_json(used: i64, quota: i64, room: Option<i64>) -> serde_json::Value {
+    let own = quota.saturating_sub(used);
+    let (total, free) = match room {
+        Some(room) if quota <= 0 || room < own => (used.saturating_add(room), room),
+        _ => (quota, own),
+    };
+    let relative = if total > 0 {
+        (used as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+    json!({ "used": used, "total": total, "free": free, "relative": relative })
+}
+
 pub async fn handle_user_info(
     State(state): State<Arc<AppState>>,
     session: crate::interfaces::nextcloud::session::SharedNcSession,
 ) -> Response {
-    let quota: (i64, i64) = match state.storage_usage_service.as_ref() {
-        Some(service) => match service.get_user_storage_info(session.user.id).await {
-            Ok((used, total)) => (used, total),
-            Err(_) => (0, 0),
-        },
-        None => (0, 0),
-    };
-
-    let free = quota.1.saturating_sub(quota.0);
-    let relative = if quota.1 > 0 {
-        (quota.0 as f64 / quota.1 as f64) * 100.0
-    } else {
-        0.0
-    };
+    let quota = user_quota(&state, session.user.id).await;
 
     // `id` MUST echo the raw wire username the client used at Basic
     // Auth time — NC desktop reads `data.id` from this endpoint and
@@ -129,12 +156,7 @@ pub async fn handle_user_info(
                 "display-name": displayname,
                 "displayname": displayname,
                 "email": session.user.email,
-                "quota": {
-                    "used": quota.0,
-                    "total": quota.1,
-                    "free": free,
-                    "relative": relative
-                }
+                "quota": quota
             }
         }
     }))
@@ -268,23 +290,7 @@ async fn user_provisioning_response(
         .unwrap_or(0);
 
     // Fetch quota from storage usage service
-    let quota: (i64, i64) = match state.storage_usage_service.as_ref() {
-        Some(service) => match service
-            .get_user_storage_info(uuid::Uuid::parse_str(&user_dto.user.id).unwrap_or_default())
-            .await
-        {
-            Ok((used, total)) => (used, total),
-            Err(_) => (0, 0),
-        },
-        None => (0, 0),
-    };
-
-    let free = quota.1.saturating_sub(quota.0);
-    let relative = if quota.1 > 0 {
-        (quota.0 as f64 / quota.1 as f64) * 100.0
-    } else {
-        0.0
-    };
+    let quota = user_quota(&state, target_id).await;
 
     Json(json!({
         "ocs": {
@@ -304,12 +310,7 @@ async fn user_provisioning_response(
                 "locale": "en_US",
                 "backend": backend,
                 "lastLogin": last_login,
-                "quota": {
-                    "used": quota.0,
-                    "total": quota.1,
-                    "free": free,
-                    "relative": relative
-                }
+                "quota": quota
             }
         }
     }))
@@ -643,6 +644,11 @@ fn advertised_max_chunk_size(storage: &crate::common::config::StorageConfig) -> 
     storage.chunk_max_bytes.min(storage.direct_put_limit()) as u64
 }
 
+/// The PATCH size tus clients are told to use: OpenCloud's default. A
+/// hint, not a limit: the tus door takes a body of any length up to what
+/// the upload declared.
+const TUS_ADVERTISED_CHUNK_BYTES: u64 = 10_000_000;
+
 /// Build the capabilities JSON tree from its config inputs. Public
 /// only under the `bench` feature caller path via
 /// [`capabilities_payload_for_bench`]; production reaches it once through
@@ -652,6 +658,7 @@ fn capabilities_payload(
     emulated_version: (u32, u32, u32),
     version_string: &str,
     max_chunk_size: u64,
+    versioning: bool,
     ocs_version: u8,
 ) -> serde_json::Value {
     let statuscode = if ocs_version == 1 { 100 } else { 200 };
@@ -688,7 +695,16 @@ fn capabilities_payload(
                         },
                         "favorites": true,
                         "undelete": true,
-                        "versioning": false
+                        "versioning": versioning,
+                        // Same keys and chunk size as OpenCloud. Served at
+                        // the WebDAV folder URL (`nextcloud/tus_handler.rs`).
+                        "tus_support": {
+                            "version": TUS_VERSION,
+                            "resumable": TUS_VERSION,
+                            "extension": TUS_EXTENSIONS,
+                            "max_chunk_size": TUS_ADVERTISED_CHUNK_BYTES,
+                            "http_method_override": ""
+                        }
                     },
                     "dav": {
                         "chunking": "1.0"
@@ -743,6 +759,7 @@ pub fn capabilities_payload_for_bench(
         emulated_version,
         version_string,
         max_chunk_size,
+        true,
         ocs_version,
     )
 }
@@ -789,11 +806,46 @@ mod tests {
     #[test]
     fn capabilities_advertise_chunked_upload_max_size() {
         for v in [1u8, 2u8] {
-            let payload = capabilities_payload("http://x", (28, 0, 4), "28.0.4", 4_194_304, v);
+            let payload =
+                capabilities_payload("http://x", (28, 0, 4), "28.0.4", 4_194_304, true, v);
             assert_eq!(
                 payload["ocs"]["data"]["capabilities"]["files"]["chunked_upload"]["max_size"],
                 4_194_304
             );
         }
+    }
+
+    /// `versioning` was a hardcoded `false`: with the versions endpoint in
+    /// place it would have hidden file history from every client.
+    #[test]
+    fn capabilities_follow_the_versions_setting_and_advertise_tus() {
+        for on in [true, false] {
+            let payload = capabilities_payload("http://x", (28, 0, 4), "28.0.4", 1, on, 2);
+            let files = &payload["ocs"]["data"]["capabilities"]["files"];
+            assert_eq!(files["versioning"], on);
+            assert_eq!(files["tus_support"]["version"], "1.0.0");
+            assert_eq!(files["tus_support"]["resumable"], "1.0.0");
+            assert_eq!(files["tus_support"]["max_chunk_size"], 10_000_000);
+            assert_eq!(files["tus_support"]["http_method_override"], "");
+            let extensions = files["tus_support"]["extension"].as_str().unwrap();
+            assert!(extensions.split(',').any(|e| e == "creation-with-upload"));
+        }
+    }
+
+    /// The tenant's quota can leave less room than the user's own: a
+    /// client that is told only about its own starts uploads that end in
+    /// a 507.
+    #[test]
+    fn the_reported_quota_is_the_narrower_of_the_users_and_the_tenants() {
+        let of = |used, quota, room| {
+            let q = quota_json(used, quota, room);
+            (q["total"].as_i64().unwrap(), q["free"].as_i64().unwrap())
+        };
+        assert_eq!(of(40, 100, None), (100, 60));
+        assert_eq!(of(40, 100, Some(500)), (100, 60));
+        assert_eq!(of(40, 100, Some(10)), (50, 10));
+        // No quota of their own, but the tenant has one.
+        assert_eq!(of(40, 0, Some(10)), (50, 10));
+        assert_eq!(quota_json(40, 100, Some(10))["relative"], 80.0);
     }
 }

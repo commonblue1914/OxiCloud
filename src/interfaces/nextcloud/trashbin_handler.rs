@@ -12,7 +12,9 @@ use std::sync::Arc;
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::trash_ports::TrashUseCase;
+use crate::application::services::trash_service::TrashService;
 use crate::common::di::AppState;
+use crate::common::errors::{DomainError, ErrorKind};
 use crate::interfaces::errors::AppError;
 use crate::interfaces::nextcloud::webdav_handler::{
     batch_resolve_ids, extract_nc_subpath_from_dest, format_oc_id, nc_id_of, nc_to_internal_path,
@@ -138,6 +140,7 @@ async fn handle_restore(
         .trash_service
         .as_ref()
         .ok_or_else(|| AppError::internal_error("Trash service not available"))?;
+    require_trash_item(&state, trash_svc, user.id, &id).await?;
 
     // RFC 4918 §9.9.4 + Sabre convention: clients send `Destination` to
     // tell the server where the restored item should land. We don't yet
@@ -191,13 +194,11 @@ async fn handle_restore(
             // refusal is unconditional. The caller can resolve by renaming
             // or trashing the conflicting live resource first.
             //
-            // We string-match for the unique-index / duplicate-key signature
-            // because restore_item currently re-wraps every storage error as
-            // InternalError, so the original DomainError::AlreadyExists kind
-            // is not propagated. A follow-up should thread the kind through
-            // and let this be a kind-based check.
+            // The string match covers the paths where restore_item still
+            // re-wraps the storage error as InternalError.
             let msg = format!("{}", e);
-            if msg.contains("duplicate key")
+            if e.kind == ErrorKind::AlreadyExists
+                || msg.contains("duplicate key")
                 || msg.contains("unique constraint")
                 || msg.to_ascii_lowercase().contains("already exists")
             {
@@ -206,10 +207,7 @@ async fn handle_restore(
                     .body(Body::empty())
                     .unwrap());
             }
-            Err(AppError::internal_error(format!(
-                "Failed to restore item: {}",
-                e
-            )))
+            Err(trash_error(e))
         }
     }
 }
@@ -251,13 +249,12 @@ async fn handle_delete_permanent(
         .trash_service
         .as_ref()
         .ok_or_else(|| AppError::internal_error("Trash service not available"))?;
+    require_trash_item(&state, trash_svc, user.id, &id).await?;
 
     trash_svc
         .delete_permanently(&id, user.id)
         .await
-        .map_err(|e| {
-            AppError::internal_error(format!("Failed to permanently delete item: {}", e))
-        })?;
+        .map_err(trash_error)?;
 
     Ok(Response::builder()
         .status(StatusCode::NO_CONTENT)
@@ -266,6 +263,38 @@ async fn handle_delete_permanent(
 }
 
 // ────────────── Helpers ──────────────
+
+/// 404 for an item that is not in this tenant's trash, audited with the
+/// reason. Restoring one answered 201 as though it had worked, deleting
+/// one 204.
+async fn require_trash_item(
+    state: &AppState,
+    trash_svc: &TrashService,
+    caller_id: Uuid,
+    id: &str,
+) -> Result<(), AppError> {
+    if trash_svc.item_exists(id).await.map_err(AppError::from)? {
+        return Ok(());
+    }
+    if let Some(nc) = state.nextcloud.as_ref() {
+        nc.file_ids.audit_refused(caller_id, "trashbin", id.into());
+    }
+    Err(trash_item_not_found())
+}
+
+fn trash_item_not_found() -> AppError {
+    AppError::not_found("Trash item not found")
+}
+
+/// The service's refusal as the client may see it. An item the caller has
+/// no right to see reads like one that is not there; both were a 500 here,
+/// which told the two apart.
+fn trash_error(e: DomainError) -> AppError {
+    match e.kind {
+        ErrorKind::NotFound => trash_item_not_found(),
+        _ => AppError::from(e),
+    }
+}
 
 /// Extract the item ID from a trashbin subpath like `trash/{id}`.
 fn extract_trash_id(subpath: &str) -> Result<String, AppError> {

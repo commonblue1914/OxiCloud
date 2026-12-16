@@ -18,11 +18,9 @@ use crate::application::adapters::webdav_adapter::{
 };
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::favorites_ports::FavoritesUseCase;
-use crate::application::ports::file_ports::{
-    FileManagementUseCase, FileRetrievalUseCase, FileUploadUseCase,
-};
+use crate::application::ports::file_ports::{FileManagementUseCase, FileRetrievalUseCase};
 use crate::application::ports::folder_ports::FolderUseCase;
-use crate::application::ports::storage_ports::StorageUsagePort;
+use crate::application::ports::resumable_upload_ports::SaveKind;
 use crate::application::ports::trash_ports::TrashUseCase;
 use crate::common::di::AppState;
 use crate::common::mime_detect::filename_from_path;
@@ -33,13 +31,14 @@ use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
 use crate::interfaces::api::handlers::webdav_handler::{
     PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
     files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
-    if_none_match_precondition_fails, mount_file_get_response, parse_update_range,
-    splice_patch_streams,
+    if_none_match_precondition_fails, mount_file_get_response, parse_update_range, put_target,
+    splice_patch_streams, store_put,
 };
 use crate::interfaces::errors::AppError;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
 use crate::interfaces::upload_ingest::{
-    PatchIngestBudget, discard_ingested, ingest_body_to_cas, ingest_range_patch_to_cas,
+    PatchIngestBudget, conflicted_copy_put_response, ingest_body_to_cas, ingest_range_patch_to_cas,
+    on_stale_from_headers,
 };
 
 /// Extension trait to map XML write errors to `String` concisely.
@@ -278,6 +277,10 @@ pub async fn handle_nc_webdav(
         "GET" => handle_get(state, &session, &subpath, req.headers()).await,
         "PUT" => handle_put(state, req, &session, &subpath).await,
         "PATCH" => handle_patch(state, req, &session, &subpath).await,
+        "POST" if crate::interfaces::api::handlers::tus_handler::is_tus(req.headers()) => {
+            crate::interfaces::nextcloud::tus_handler::handle_create(state, req, &session, &subpath)
+                .await
+        }
         "MKCOL" => handle_mkcol(state, &session, &subpath).await,
         "DELETE" => handle_delete(state, &session, &subpath).await,
         "MOVE" => handle_move(state, req, &session, &subpath).await,
@@ -905,7 +908,6 @@ async fn handle_put(
         .await
         .ok();
     let current_etag = existing.as_ref().map(|f| f.etag.as_str());
-    let mut stale_copy_of: Option<String> = None;
 
     if let Some(value) = req
         .headers()
@@ -915,26 +917,19 @@ async fn handle_put(
     {
         return Ok(precondition_failed_response());
     }
-    if let Some(value) = req
-        .headers()
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
-        && if_match_precondition_fails(value, current_etag)
-    {
-        // A stale `If-Match` is 412 unless the client asked for the upload
-        // to be kept next to the file
-        // (`X-OxiCloud-On-Stale: conflicted_copy`).
-        match (
-            crate::interfaces::upload_ingest::on_stale_from_headers(req.headers())?,
-            existing.as_ref(),
-        ) {
-            (
-                crate::application::ports::resumable_upload_ports::StalePolicy::ConflictedCopy,
-                Some(f),
-            ) => stale_copy_of = Some(f.id.clone()),
-            _ => return Ok(precondition_failed_response()),
-        }
-    }
+    // A stale `If-Match` is 412 unless the client asked for the upload to
+    // be kept next to the file (`X-OxiCloud-On-Stale: conflicted_copy`). A
+    // matching one is checked again by the write itself (see `store_put`).
+    let Some(target) = put_target(
+        req.headers()
+            .get(header::IF_MATCH)
+            .and_then(|v| v.to_str().ok()),
+        if_header.as_deref(),
+        existing.as_ref(),
+        on_stale_from_headers(req.headers())?,
+    ) else {
+        return Ok(precondition_failed_response());
+    };
 
     // ── Existence-check depth (RFC 4918 §9.7.1) ───────────────────────
     // Mirrors the plain WebDAV surface's `handle_put`: PUT to an existing
@@ -972,6 +967,7 @@ async fn handle_put(
     // file reached through /remote.php/dav/.
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        chroot.drive_id,
         if_header.as_deref(),
         &internal_path,
         current_etag,
@@ -1009,42 +1005,9 @@ async fn handle_put(
     // using the lookup already done above for the precondition check.
     let existed = existing.is_some();
 
-    // ── Quota enforcement ─────────────────────────────────────────────
-    if let Some(storage_svc) = state.storage_usage_service.as_ref()
-        && let Err(err) = storage_svc
-            .check_storage_quota(session.user.id, ingested.size)
-            .await
-    {
-        discard_ingested(&state.core.blob_handler, &ingested).await;
-        tracing::warn!(
-            "⛔ NC WEBDAV PUT REJECTED (quota): user={}, file={}, size={}",
-            session.user.id,
-            internal_path,
-            ingested.size
-        );
-        return Err(AppError::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            err.message,
-            "QuotaExceeded",
-        ));
-    }
-
-    if let Some(file_id) = stale_copy_of {
-        let copy = upload_service
-            .save_stale_as_conflicted_copy_with_perms(
-                session.user.id,
-                &file_id,
-                ingested.stored(),
-                oc_mtime,
-                &session.user.username,
-            )
-            .await
-            .map_err(AppError::from)?;
-        return Ok(crate::interfaces::upload_ingest::conflicted_copy_put_response(&copy));
-    }
-
     // Single streaming path — handles both update and create internally,
-    // swapping the file row onto the already-ingested blob.
+    // swapping the file row onto the already-ingested blob. Permissions
+    // and quotas are the service's, every write door the same.
     // AuthZ audit #6 (2026-07-12): route `_with_perms` errors through
     // `AppError::from` so authz denials surface as 404 (the anti-enum
     // shape) instead of a `map_err → internal_error` 500 that gives a
@@ -1052,18 +1015,22 @@ async fn handle_put(
     // `QuotaExceeded → 507`, `AlreadyExists → 409`, `InvalidInput → 400` —
     // matching this surface's own `handle_patch` and the plain WebDAV
     // `handle_put`.
-    let stored = upload_service
-        .update_file_streaming_with_perms(
-            &internal_path,
-            chroot.drive_id,
-            ingested.stored(),
-            &content_type,
-            oc_mtime,
-            session.user.id,
-            None,
-        )
-        .await
-        .map_err(AppError::from)?;
+    let (stored, save_kind) = store_put(
+        upload_service,
+        target,
+        &internal_path,
+        chroot.drive_id,
+        ingested.stored(),
+        &content_type,
+        oc_mtime,
+        session.user.id,
+        &session.user.username,
+    )
+    .await
+    .map_err(AppError::from)?;
+    if save_kind == SaveKind::ConflictedCopy {
+        return Ok(conflicted_copy_put_response(&stored));
+    }
 
     let status = if existed {
         StatusCode::NO_CONTENT
@@ -1205,6 +1172,7 @@ async fn handle_patch(
     // also protects the same file reached through /remote.php/dav/.
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        chroot.drive_id,
         if_header.as_deref(),
         &internal_path,
         Some(&file.etag),
@@ -1273,14 +1241,12 @@ async fn handle_patch(
     // same stale snapshot, then blindly overwriting each other.
     let new_size = ingested.size;
     let stored = cas_write_patch(
-        &state,
         upload_service,
         &internal_path,
         chroot.drive_id,
         &ingested,
         session.user.id,
         &file.content_hash,
-        "NC WEBDAV PATCH",
     )
     .await?;
 
@@ -1783,9 +1749,15 @@ async fn handle_move(
 /// expected DAV prefix.  For full URLs the host is ignored — the path alone is
 /// used — so an attacker cannot redirect the server to a different host.
 pub fn extract_nc_subpath_from_dest(dest: &str, username: &str) -> Option<String> {
+    extract_dav_subpath_from_dest(dest, "files", username)
+}
+
+/// [`extract_nc_subpath_from_dest`] for any `/remote.php/dav/{surface}/`.
+pub fn extract_dav_subpath_from_dest(dest: &str, surface: &str, username: &str) -> Option<String> {
     let prefix = format!(
-        "{}/remote.php/dav/files/{}/",
+        "{}/remote.php/dav/{}/{}/",
         crate::common::config::server_base_path(),
+        surface,
         username
     );
     // For full URLs, extract the path portion (everything after the authority).

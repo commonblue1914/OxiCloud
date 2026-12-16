@@ -599,22 +599,9 @@ pub async fn auth_middleware(
 
         // ── 2. Try Basic Auth with App Passwords ─────────────────
         //
-        // Not in multi-tenant mode. Its verification cache is keyed by the
-        // credential alone, and the clients that use it (WebDAV, CalDAV,
-        // CardDAV, Nextcloud) are switched off there anyway. Refused with
-        // an audit line rather than ignored, so a client sees why.
-        if header_value.starts_with("Basic ") && crate::common::tenant_context::is_multi_tenant() {
-            tracing::info!(
-                target: "audit",
-                event = "auth.login_rejected",
-                reason = "basic_auth_disabled_multi_tenant",
-                origin = "app_password",
-                "👮🏻‍♂️ Basic (app-password) authentication refused in multi-tenant mode",
-            );
-            return Err(AuthError::InvalidToken(
-                "App passwords are not available on this server".to_string(),
-            ));
-        }
+        // In multi-tenant mode too (M2 phase E): the credential is verified
+        // and cached for the request's tenant only, see
+        // `AppPasswordService::verify_basic_auth`.
         if let Some(basic_encoded) = header_value.strip_prefix("Basic ") {
             let basic_encoded = basic_encoded.trim();
             if !basic_encoded.is_empty() {

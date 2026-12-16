@@ -135,7 +135,7 @@ impl ResumableUploadService {
     }
 
     /// The base name of a client-supplied file name (no directories).
-    fn base_name(raw: &str) -> Result<String, DomainError> {
+    pub(crate) fn base_name(raw: &str) -> Result<String, DomainError> {
         let base = raw
             .rsplit('/')
             .next()

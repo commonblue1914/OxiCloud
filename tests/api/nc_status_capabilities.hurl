@@ -56,6 +56,19 @@ jsonpath "$.ocs.data.capabilities.theming.name" == "OxiCloud"
 # OXICLOUD_DIRECT_PUT_MAX_BYTES turned every desktop upload into a 413.
 # Test env sets both caps to 4 MiB, so the smaller of them is 4194304.
 jsonpath "$.ocs.data.capabilities.files.chunked_upload.max_size" == 4194304
+# M2 phase E: what ownCloud and OpenCloud clients read before they use tus
+# (same keys and chunk size as OpenCloud), and the flag without which no
+# client offers file history (it was a hardcoded false). The older keys
+# stay.
+jsonpath "$.ocs.data.capabilities.files.tus_support.version" == "1.0.0"
+jsonpath "$.ocs.data.capabilities.files.tus_support.resumable" == "1.0.0"
+jsonpath "$.ocs.data.capabilities.files.tus_support.extension" contains "creation-with-upload"
+jsonpath "$.ocs.data.capabilities.files.tus_support.max_chunk_size" == 10000000
+jsonpath "$.ocs.data.capabilities.files.tus_support.http_method_override" == ""
+jsonpath "$.ocs.data.capabilities.files.versioning" == true
+jsonpath "$.ocs.data.capabilities.files.bigfilechunking" == true
+jsonpath "$.ocs.data.capabilities.files.undelete" == true
+jsonpath "$.ocs.data.capabilities.dav.chunking" == "1.0"
 
 
 # ─────────────────────────────────────────────────────────────
@@ -79,3 +92,16 @@ jsonpath "$.ocs.data.capabilities.theming.name" == "OxiCloud"
 # OXICLOUD_DIRECT_PUT_MAX_BYTES turned every desktop upload into a 413.
 # Test env sets both caps to 4 MiB, so the smaller of them is 4194304.
 jsonpath "$.ocs.data.capabilities.files.chunked_upload.max_size" == 4194304
+# M2 phase E: what ownCloud and OpenCloud clients read before they use tus
+# (same keys and chunk size as OpenCloud), and the flag without which no
+# client offers file history (it was a hardcoded false). The older keys
+# stay.
+jsonpath "$.ocs.data.capabilities.files.tus_support.version" == "1.0.0"
+jsonpath "$.ocs.data.capabilities.files.tus_support.resumable" == "1.0.0"
+jsonpath "$.ocs.data.capabilities.files.tus_support.extension" contains "creation-with-upload"
+jsonpath "$.ocs.data.capabilities.files.tus_support.max_chunk_size" == 10000000
+jsonpath "$.ocs.data.capabilities.files.tus_support.http_method_override" == ""
+jsonpath "$.ocs.data.capabilities.files.versioning" == true
+jsonpath "$.ocs.data.capabilities.files.bigfilechunking" == true
+jsonpath "$.ocs.data.capabilities.files.undelete" == true
+jsonpath "$.ocs.data.capabilities.dav.chunking" == "1.0"

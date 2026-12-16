@@ -17,7 +17,7 @@ use axum::{
 
 use crate::application::dtos::file_dto::FileDto;
 use crate::application::dtos::file_version_dto::FileVersionDto;
-use crate::application::services::file_version_service::FileVersionService;
+use crate::application::services::file_version_service::{FileVersionService, VersionContent};
 use crate::common::di::AppState;
 use crate::interfaces::api::handlers::file_handler::build_content_disposition;
 use crate::interfaces::errors::AppError;
@@ -71,9 +71,16 @@ pub async fn download_file_version(
     auth_user: AuthUser,
     Path((id, version_id)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
-    let content = service(&state)?
-        .content_with_perms(auth_user.id, &id, &version_id)
-        .await?;
+    version_content_response(
+        service(&state)?
+            .content_with_perms(auth_user.id, &id, &version_id)
+            .await?,
+    )
+}
+
+/// A version's bytes as a download. Shared with the NextCloud versions
+/// endpoint.
+pub(crate) fn version_content_response(content: VersionContent) -> Result<Response, AppError> {
     let v = &content.version;
     // Always an attachment: a version is downloaded for recovery, never
     // previewed, so it never needs the inline allowlist at all.

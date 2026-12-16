@@ -13,12 +13,9 @@
 //!   ([`ResumablePartStore::seal`]). The offset a client is told therefore
 //!   never counts bytes a power cut could take back.
 //!
-//! **Tenant namespace.** The default tenant's uploads sit under the
-//! chunk root (`OXICLOUD_CHUNK_DIR`, else `<storage>/.uploads`) in
-//! `tus/`. Any other tenant's sit inside that tenant's storage root,
-//! `<storage>/.tenants/<tenant-id>/.uploads/tus/`, beside its `.blobs/`.
-//! With no tenant in scope there is no directory at all: the call fails,
-//! like a blob access without a tenant.
+//! **Tenant namespace.** One `tus/` directory per tenant, and none at all
+//! without a tenant in scope: see
+//! [`TenantUploadRoot`](super::tenant_upload_root::TenantUploadRoot).
 //!
 //! These files are scratch (`src/AGENTS.md` § Storage backend access):
 //! losing the local disk loses unfinished uploads, which their clients
@@ -31,27 +28,19 @@ use tokio::fs;
 use uuid::Uuid;
 
 use crate::common::errors::DomainError;
-use crate::common::tenant_context;
-use crate::domain::entities::tenant::DEFAULT_TENANT_ID;
-use crate::infrastructure::services::tenant_routed_blob_backend::TENANTS_DIR;
+use crate::infrastructure::services::tenant_upload_root::TenantUploadRoot;
 
 /// Directory under an uploads root that holds resumable uploads.
 const TUS_DIR: &str = "tus";
-/// A tenant's own uploads root, inside its storage root.
-const TENANT_UPLOADS_DIR: &str = ".uploads";
 
 pub struct ResumablePartStore {
-    /// `<chunk root>/tus`: the default tenant's uploads.
-    default_root: PathBuf,
-    /// `<storage>/.tenants`.
-    tenants_root: PathBuf,
+    uploads: TenantUploadRoot,
 }
 
 impl ResumablePartStore {
     pub fn new(chunk_root: &Path, storage_path: &Path) -> Self {
         Self {
-            default_root: chunk_root.join(TUS_DIR),
-            tenants_root: storage_path.join(TENANTS_DIR),
+            uploads: TenantUploadRoot::new(chunk_root, storage_path, TUS_DIR),
         }
     }
 
@@ -61,26 +50,7 @@ impl ResumablePartStore {
 
     /// The uploads directory of the tenant this task runs for.
     pub fn root(&self) -> Result<PathBuf, DomainError> {
-        let Some(tenant) = tenant_context::current() else {
-            tracing::warn!(
-                target: "audit",
-                event = "tenancy.upload_storage_without_tenant",
-                reason = "no_tenant_in_scope",
-                "👮🏻‍♂️ resumable-upload storage requested outside any tenant scope",
-            );
-            return Err(DomainError::internal_error(
-                "ResumableUpload",
-                "no tenant in scope",
-            ));
-        };
-        Ok(if tenant == DEFAULT_TENANT_ID {
-            self.default_root.clone()
-        } else {
-            self.tenants_root
-                .join(tenant.to_string())
-                .join(TENANT_UPLOADS_DIR)
-                .join(TUS_DIR)
-        })
+        self.uploads.resolve()
     }
 
     pub fn upload_dir(&self, upload_id: Uuid) -> Result<PathBuf, DomainError> {
@@ -217,7 +187,8 @@ impl ResumablePartStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::entities::tenant::TenantId;
+    use crate::common::tenant_context;
+    use crate::domain::entities::tenant::{DEFAULT_TENANT_ID, TenantId};
 
     fn store(tmp: &Path) -> ResumablePartStore {
         ResumablePartStore::new(&tmp.join(".uploads"), tmp)

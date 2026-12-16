@@ -29,8 +29,7 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::file_ports::{FileManagementUseCase, FileUploadUseCase};
 use crate::application::ports::folder_ports::FolderUseCase;
-use crate::application::ports::resumable_upload_ports::StalePolicy;
-use crate::application::ports::storage_ports::StorageUsagePort;
+use crate::application::ports::resumable_upload_ports::{SaveKind, StalePolicy};
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
 use crate::application::services::folder_service::FolderService;
@@ -40,11 +39,12 @@ use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::{DeadPropertyStore, ResourceRef};
+use crate::infrastructure::services::webdav_lock_service::lock_key;
 use crate::interfaces::api::handlers::sync_collection;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
 use crate::interfaces::range_requests::{not_modified_response, range_response};
-use crate::interfaces::upload_ingest::{IngestedBlob, RangeSegment, discard_ingested};
+use crate::interfaces::upload_ingest::{IngestedBlob, RangeSegment};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1052,7 +1052,9 @@ async fn handle_proppatch(
     // pseudo-root has no DB row to anchor dead properties on; treat
     // it as an empty target and reject the PROPPATCH itself below.
     let (drive_id, path) = match resolve_webdav_scope(&state, user.id, &path).await? {
-        WebdavTarget::ListDrives => (Uuid::nil(), String::new()),
+        // The pseudo-root is the caller's own view, so a lock on it is
+        // scoped to the caller (see `handle_lock`).
+        WebdavTarget::ListDrives => (user.id, String::new()),
         WebdavTarget::Scope(scope) => (scope.drive_id, scope.db_path),
     };
 
@@ -1067,6 +1069,7 @@ async fn handle_proppatch(
         .map(|s| s.to_string());
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        drive_id,
         if_header_owned.as_deref(),
         &path,
         None,
@@ -1816,17 +1819,24 @@ fn evaluate_if_header(
 ///
 /// Shared by `handle_put`, `handle_delete`, `handle_move`,
 /// `handle_copy`, and `handle_proppatch`.
+///
+/// `drive_id` is the drive `path` is in. The store is shared by the whole
+/// process, and the same path (`Personal/notes.txt`) exists in every
+/// user's drive, see [`lock_key`].
 pub(crate) fn enforce_native_lock(
     lock_store: &crate::infrastructure::services::webdav_lock_service::WebDavLockStore,
+    drive_id: Uuid,
     if_header: Option<&str>,
     path: &str,
     current_etag: Option<&str>,
 ) -> Option<Response<Body>> {
     // Check the exact path, then walk up parent collections for depth-infinity
     // locks (RFC 4918 §6.1: a lock on a collection with Depth: infinity also
-    // covers all descendant members).
-    let entry = lock_store.get_by_path(path).or_else(|| {
-        let mut p = path;
+    // covers all descendant members). The walk ends at the key's drive
+    // segment, so it never leaves the drive.
+    let key = lock_key(drive_id, path);
+    let entry = lock_store.get_by_path(&key).or_else(|| {
+        let mut p = key.as_str();
         loop {
             let idx = p.rfind('/')?;
             p = &p[..idx];
@@ -1968,16 +1978,14 @@ async fn handle_put(
 
     // ── Existence check ───────────────────────────────────────────────
     // Resolves to: File(existing), Folder(wrong), or Err(new file).
-    // Sets `file_existed` for 201 vs 204 and `current_etag` for If-Match.
+    // `existing` decides 201 vs 204 and is what If-Match is checked against.
     //
     // Post-D7 the resolver is drive-scoped, not owner-scoped, so we
     // explicitly `authz.require(Read, …)` on every returned resource
     // before consuming it. The actual overwrite is authorised as
     // `Update` inside `update_file_streaming`; this Read check is the
     // defence-in-depth existence-proof (see project_webdav_authz_second_audit).
-    let mut file_existed = false;
-    let mut current_etag: Option<String> = None;
-    let mut existing_file_id: Option<String> = None;
+    let mut existing: Option<FileDto> = None;
     if let Some(resolver) = &state.path_resolver {
         match resolver.resolve_path_in_drive(&path, drive_id).await {
             Ok(ResolvedResource::File(f)) => {
@@ -1991,9 +1999,7 @@ async fn handle_put(
                         Resource::File(file_uuid),
                     )
                     .await?;
-                file_existed = true;
-                current_etag = Some(f.etag.clone());
-                existing_file_id = Some(f.id.clone());
+                existing = Some(f);
             }
             Ok(ResolvedResource::Folder(_)) => {
                 return Err(AppError::bad_request("Cannot PUT to a directory"));
@@ -2044,11 +2050,13 @@ async fn handle_put(
     // is the only site where litmus exercises the full §10.4 grammar
     // (locks/fail_complex_cond_put); other handlers pass `None` and
     // fall back to the existence-only semantics.
+    let current_etag = existing.as_ref().map(|f| f.etag.as_str());
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        drive_id,
         if_header_owned.as_deref(),
         &path,
-        current_etag.as_deref(),
+        current_etag,
     ) {
         return Ok(resp);
     }
@@ -2059,7 +2067,7 @@ async fn handle_put(
     // multi-value lists and the weak/strong distinction the previous
     // hand-rolled single-tag comparison here didn't.
     if let Some(ref value) = if_none_match
-        && if_none_match_precondition_fails(value, current_etag.as_deref())
+        && if_none_match_precondition_fails(value, current_etag)
     {
         return Err(AppError::precondition_failed(
             "If-None-Match — resource already exists with that ETag",
@@ -2067,15 +2075,14 @@ async fn handle_put(
     }
     // A stale `If-Match` is 412 unless the client asked for the upload to
     // be kept next to the file (`X-OxiCloud-On-Stale: conflicted_copy`).
-    let mut stale_copy_of: Option<String> = None;
-    if let Some(ref value) = if_match
-        && if_match_precondition_fails(value, current_etag.as_deref())
-    {
-        match (on_stale, existing_file_id.take()) {
-            (StalePolicy::ConflictedCopy, Some(file_id)) => stale_copy_of = Some(file_id),
-            _ => return Err(AppError::precondition_failed("If-Match — ETag mismatch")),
-        }
-    }
+    let Some(target) = put_target(
+        if_match.as_deref(),
+        if_header_owned.as_deref(),
+        existing.as_ref(),
+        on_stale,
+    ) else {
+        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
+    };
 
     // ── Streaming ingest ──────────────────────────────────────────────
     let filename = crate::common::mime_detect::filename_from_path(&path).to_string();
@@ -2088,63 +2095,34 @@ async fn handle_put(
     )
     .await?;
 
-    // ── Quota enforcement ─────────────────────────────────────────────
-    if let Some(storage_svc) = state.storage_usage_service.as_ref()
-        && let Err(err) = storage_svc
-            .check_storage_quota(user.id, ingested.size)
-            .await
-    {
-        upload_ingest::discard_ingested(&state.core.blob_handler, &ingested).await;
-        tracing::warn!(
-            "⛔ WEBDAV PUT REJECTED (quota): user={}, file={}, size={}",
-            user.id,
-            path,
-            ingested.size
-        );
-        return Err(AppError::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            err.message,
-            "QuotaExceeded",
-        ));
-    }
-
-    if let Some(file_id) = stale_copy_of {
-        let copy = file_upload_service
-            .save_stale_as_conflicted_copy_with_perms(
-                user.id,
-                &file_id,
-                ingested.stored(),
-                None,
-                &user.username,
-            )
-            .await?;
-        return Ok(upload_ingest::conflicted_copy_put_response(&copy));
-    }
-
     // ── Atomic store ──────────────────────────────────────────────────
     // `drive_id` was resolved above (existence-check block) and is
     // reused here — the same drive that scoped the resolver scopes the
-    // write. `update_file_streaming` enforces `Permission::Update`
-    // internally via its `_with_perms` shape.
+    // write. Permissions and quotas are the service's, every write door
+    // the same.
     let content_type = ingested.content_type.clone();
-    let result = file_upload_service
-        .update_file_streaming_with_perms(
-            &path,
-            drive_id,
-            ingested.stored(),
-            &content_type,
-            None,
-            user.id,
-            None,
-        )
-        .await;
+    let result = store_put(
+        file_upload_service,
+        target,
+        &path,
+        drive_id,
+        ingested.stored(),
+        &content_type,
+        None,
+        user.id,
+        &user.username,
+    )
+    .await;
 
     match result {
-        Ok(file_dto) => {
+        Ok((copy, SaveKind::ConflictedCopy)) => {
+            Ok(upload_ingest::conflicted_copy_put_response(&copy))
+        }
+        Ok((file_dto, _)) => {
             // RFC 4918 §9.7.1: 201 Created for new resources, 204 No Content
             // for overwrites. Always include ETag so clients can use it for
             // subsequent conditional requests without a round-trip HEAD.
-            let status = if file_existed {
+            let status = if existing.is_some() {
                 StatusCode::NO_CONTENT
             } else {
                 StatusCode::CREATED
@@ -2259,6 +2237,131 @@ pub(crate) fn if_match_precondition_fails(header: &str, current_etag: Option<&st
     })
 }
 
+/// What a PUT may write, decided from its preconditions before the body
+/// is read. See [`put_target`].
+pub(crate) enum PutTarget {
+    /// No entity tag asked for: create the file, or replace what is there.
+    Path,
+    /// The entity tag held: replace exactly the content it named.
+    Matching {
+        file_id: String,
+        content_hash: String,
+        on_stale: StalePolicy,
+    },
+    /// The entity tag is stale and the client asked for a conflicted copy.
+    StaleCopyOf { file_id: String },
+}
+
+/// Evaluate a PUT's `If-Match` against the file as it is now. `None` is
+/// the 412.
+///
+/// The early answer saves ingesting a body that would be thrown away. It
+/// decides nothing about what happens while the body arrives: for that,
+/// [`PutTarget::Matching`] carries the content it matched into
+/// [`store_put`], which writes only over that content.
+///
+/// `if_header` is the WebDAV `If:` header, which can carry entity tags of
+/// its own (`If: </dest> (["etag"])` is how the NextCloud desktop client
+/// makes a chunked MOVE conditional). [`enforce_native_lock`] has already
+/// refused the ones that do not hold against `existing`; what is left is
+/// to hold the write to that same content.
+pub(crate) fn put_target(
+    if_match: Option<&str>,
+    if_header: Option<&str>,
+    existing: Option<&FileDto>,
+    on_stale: StalePolicy,
+) -> Option<PutTarget> {
+    if let Some(value) = if_match
+        && if_match_precondition_fails(value, existing.map(|f| f.etag.as_str()))
+    {
+        return match existing {
+            Some(file) if on_stale == StalePolicy::ConflictedCopy => Some(PutTarget::StaleCopyOf {
+                file_id: file.id.clone(),
+            }),
+            _ => None,
+        };
+    }
+    let names_content = if_match.is_some_and(|v| v.trim() != "*")
+        || if_header.is_some_and(if_header_has_entity_tag);
+    Some(match existing {
+        Some(file) if names_content => PutTarget::Matching {
+            file_id: file.id.clone(),
+            content_hash: file.content_hash.clone(),
+            on_stale,
+        },
+        _ => PutTarget::Path,
+    })
+}
+
+/// Whether an `If:` header makes the request depend on a resource's
+/// content, not only on a lock token.
+fn if_header_has_entity_tag(header: &str) -> bool {
+    parse_if_header(header)
+        .iter()
+        .flatten()
+        .any(|c| matches!(c, IfCondition::EntityTag { .. }))
+}
+
+/// Store an ingested PUT body according to its [`PutTarget`].
+///
+/// A conditional PUT is compare-and-write in ONE statement: the
+/// `UPDATE` carries the content hash the client's entity tag named, so a
+/// save that lands while this body was arriving makes it fail with
+/// `PreconditionFailed` (or become the conflicted copy the client asked
+/// for) instead of being overwritten unseen. Same call as tus completion
+/// and `PUT /api/files/{id}/content`.
+///
+/// Shared by the native PUT, the NextCloud PUT and the NextCloud chunked
+/// MOVE. Consumes `blob`'s reference on every path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_put(
+    upload_service: &FileUploadService,
+    target: PutTarget,
+    path: &str,
+    drive_id: Uuid,
+    blob: crate::application::ports::file_ports::StoredBlob,
+    content_type: &str,
+    modified_at: Option<i64>,
+    caller_id: Uuid,
+    actor: &str,
+) -> Result<(FileDto, SaveKind), crate::common::errors::DomainError> {
+    match target {
+        PutTarget::Path => upload_service
+            .update_file_streaming_with_perms(
+                path,
+                drive_id,
+                blob,
+                content_type,
+                modified_at,
+                caller_id,
+                None,
+            )
+            .await
+            .map(|dto| (dto, SaveKind::Updated)),
+        PutTarget::Matching {
+            file_id,
+            content_hash,
+            on_stale,
+        } => {
+            upload_service
+                .update_file_content_resolving_with_perms(
+                    caller_id,
+                    &file_id,
+                    blob,
+                    modified_at,
+                    Some(&content_hash),
+                    on_stale,
+                    actor,
+                )
+                .await
+        }
+        PutTarget::StaleCopyOf { file_id } => upload_service
+            .save_stale_as_conflicted_copy_with_perms(caller_id, &file_id, blob, modified_at, actor)
+            .await
+            .map(|dto| (dto, SaveKind::ConflictedCopy)),
+    }
+}
+
 /// Build the untouched prefix/suffix byte-range streams either side of a
 /// PATCH edit, paired with their known lengths (`upload_ingest::RangeSegment`)
 /// ready to hand to `ingest_range_patch_to_cas`.
@@ -2303,48 +2406,22 @@ pub(crate) async fn splice_patch_streams(
     Ok(((prefix_stream, start), (suffix_stream, suffix_len)))
 }
 
-/// Quota-check + compare-and-swap write for a PATCH edit already spliced and
-/// ingested into the chunk store (`ingested`). On quota rejection the blob
-/// reference just taken by ingest is released and `QuotaExceeded` (507) is
-/// returned; on success this is the CAS write keyed on `expected_hash` (the
-/// file's pre-splice content hash) that closes the race between two
-/// concurrent PATCHes to disjoint ranges of the same file (see
-/// `FileBlobWritePort::swap_blob_hash`).
+/// Compare-and-swap write for a PATCH edit already spliced and ingested
+/// into the chunk store (`ingested`), keyed on `expected_hash` (the file's
+/// pre-splice content hash). That closes the race between two concurrent
+/// PATCHes to disjoint ranges of the same file (see
+/// `FileBlobWritePort::swap_blob_hash`). Permissions and quotas are the
+/// service's, which releases the blob reference on every refusal.
 ///
-/// `pub(crate)` — shared by the plain and NextCloud-surface PATCH handlers;
-/// `log_prefix` lets each surface keep its own log-line tag (`"WEBDAV PATCH"`
-/// vs `"NC WEBDAV PATCH"`) for grep-ability.
-#[allow(clippy::too_many_arguments)]
+/// `pub(crate)` — shared by the plain and NextCloud-surface PATCH handlers.
 pub(crate) async fn cas_write_patch(
-    state: &AppState,
     upload_service: &FileUploadService,
     path: &str,
     drive_id: Uuid,
     ingested: &IngestedBlob,
     caller_id: Uuid,
     expected_hash: &str,
-    log_prefix: &str,
 ) -> Result<FileDto, AppError> {
-    if let Some(storage_svc) = state.storage_usage_service.as_ref()
-        && let Err(err) = storage_svc
-            .check_storage_quota(caller_id, ingested.size)
-            .await
-    {
-        discard_ingested(&state.core.blob_handler, ingested).await;
-        tracing::warn!(
-            "⛔ {} REJECTED (quota): user={}, file={}, size={}",
-            log_prefix,
-            caller_id,
-            path,
-            ingested.size
-        );
-        return Err(AppError::new(
-            StatusCode::INSUFFICIENT_STORAGE,
-            err.message,
-            "QuotaExceeded",
-        ));
-    }
-
     let content_type = ingested.content_type.clone();
     upload_service
         .update_file_streaming_with_perms(
@@ -2474,6 +2551,7 @@ async fn handle_patch(
     // ── Active-lock guard + RFC 4918 §10.4 If: evaluation ─────────────
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        drive_id,
         if_header_owned.as_deref(),
         &path,
         Some(&file.etag),
@@ -2544,14 +2622,12 @@ async fn handle_patch(
     // same stale snapshot, then blindly overwriting each other.
     let new_size = ingested.size;
     let file_dto = cas_write_patch(
-        &state,
         file_upload_service,
         &path,
         drive_id,
         &ingested,
         user.id,
         &file.content_hash,
-        "WEBDAV PATCH",
     )
     .await?;
 
@@ -2856,6 +2932,7 @@ async fn handle_delete(
         .map(|s| s.to_string());
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        drive_id,
         if_header_owned.as_deref(),
         &path,
         None,
@@ -2996,6 +3073,7 @@ async fn handle_move(
     // path — same key `handle_lock` used when it registered the lock.
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        src_drive_id,
         if_header_owned.as_deref(),
         &source_path,
         None,
@@ -3008,6 +3086,7 @@ async fn handle_move(
     // satisfy it.
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        dst_drive_id,
         if_header_owned.as_deref(),
         &destination_path,
         None,
@@ -3297,6 +3376,7 @@ async fn handle_copy(
     // Active-lock guard on the destination (RFC 4918 §9.10.4).
     if let Some(resp) = enforce_native_lock(
         &state.webdav_lock_store,
+        dst_drive_id,
         if_header_owned.as_deref(),
         &destination_path,
         None,
@@ -3498,12 +3578,17 @@ async fn handle_lock(
     // Locking the URL path here and looking up the DB path in PUT
     // would silently defeat the lock — that's the regression this
     // shape prevents.
+    //
+    // The pseudo-root has no drive: each caller sees their own, so a lock
+    // on it is keyed by the caller. Keyed by a shared nil id, one user's
+    // `LOCK /webdav/` answered 423 to every other user of the server.
     let (drive_id, path) = if path.is_empty() || path == "/" {
-        (Uuid::nil(), path)
+        (user.id, String::new())
     } else {
         let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
         (scope.drive_id, scope.db_path)
     };
+    let lock_key = lock_key(drive_id, &path);
 
     // Determine collection-vs-file for href shape AND resolve the
     // target for AuthZ. Root + known folders → collection; existing
@@ -3627,10 +3712,20 @@ async fn handle_lock(
             .trim_end_matches(">)")
             .to_string();
 
-        // Refresh the lock in the store (extends TTL)
+        // Refresh the lock in the store (extends TTL). Only its owner,
+        // and only through a URL the lock covers (RFC 4918 §9.10.2); every
+        // other case is the same 412 as a token that does not exist.
         let entry = lock_store
-            .refresh(&token, timeout.as_deref())
-            .ok_or_else(|| {
+            .refresh(&token, &lock_key, user.id, timeout.as_deref())
+            .map_err(|denied| {
+                tracing::info!(
+                    target: "audit",
+                    event = "webdav.lock_refresh_denied",
+                    reason = denied.as_str(),
+                    caller_id = %user.id,
+                    drive_id = %drive_id,
+                    "👮🏻‍♂️ LOCK refresh refused",
+                );
                 AppError::precondition_failed(format!("Lock token not found or expired: {}", token))
             })?;
 
@@ -3670,7 +3765,7 @@ async fn handle_lock(
         // `caller_user_id` is stamped on the entry so `handle_unlock`
         // can enforce RFC 4918 §9.11's owner-only rule.
         let entry = lock_store
-            .acquire(&path, lock_info, Some(user.id))
+            .acquire(&lock_key, lock_info, Some(user.id))
             .map_err(|existing| {
                 AppError::locked(format!(
                     "Resource already locked by token {}",

@@ -20,6 +20,45 @@ impl AppPasswordPgRepository {
     fn pool(&self) -> &PgPool {
         &self.pool
     }
+
+    /// Which tenant holds an app password with this username and secret
+    /// prefix. **Audit only**, and only meaningful in a platform scope:
+    /// under a request's own tenant it can name no other.
+    ///
+    /// The prefix is 8 random characters of the secret, so together with
+    /// the username it identifies the credential without its hash being
+    /// read across tenants.
+    pub async fn tenant_of_credential(
+        &self,
+        username: &str,
+        prefix: &str,
+    ) -> Result<Option<Uuid>, DomainError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT ap.tenant_id
+              FROM auth.users u
+              JOIN auth.app_passwords ap ON ap.user_id = u.id
+             WHERE u.username = $1
+               AND ap.prefix = $2
+             LIMIT 1
+            "#,
+        )
+        .bind(username)
+        .bind(prefix)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| DomainError::internal_error("AppPasswordPg", format!("tenant_of: {e}")))
+    }
+
+    /// The tenant a credential id belongs to. **Audit only**, in a
+    /// platform scope, like [`Self::tenant_of_credential`].
+    pub async fn tenant_of_id(&self, id: Uuid) -> Result<Option<Uuid>, DomainError> {
+        sqlx::query_scalar("SELECT tenant_id FROM auth.app_passwords WHERE id = $1")
+            .bind(id)
+            .fetch_optional(self.pool())
+            .await
+            .map_err(|e| DomainError::internal_error("AppPasswordPg", format!("tenant_of: {e}")))
+    }
 }
 
 impl AppPasswordStoragePort for AppPasswordPgRepository {

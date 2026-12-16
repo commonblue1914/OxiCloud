@@ -1,5 +1,6 @@
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::common::errors::DomainError;
+use crate::common::tenant_context;
 use crate::infrastructure::repositories::pg::UserPgRepository;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -591,19 +592,37 @@ impl StorageUsageService {
             Some((_, used, quota)) => Self::eval_user_envelope(used, quota, additional_bytes),
             None => Ok(()),
         }
-        .and_then(|()| match drive {
-            Some((_, used, quota)) => Self::eval_drive_cap(used, quota, additional_bytes),
-            None => Ok(()),
+        .map_err(|e| ("user_quota", e))
+        .and_then(|()| {
+            match drive {
+                Some((_, used, quota)) => Self::eval_drive_cap(used, quota, additional_bytes),
+                None => Ok(()),
+            }
+            .map_err(|e| ("drive_quota", e))
         });
-        let Err(refusal) = verdict else {
+        let Err((reason, refusal)) = verdict else {
             return Ok(());
-        };
-        // Beyond any quota a counter can hold: no history could make room.
-        let Ok(additional) = i64::try_from(additional_bytes) else {
-            return Err(refusal);
         };
         let drive_id = drive.map(|(id, _, _)| id);
         let user_id = user.map(|(id, _, _)| id);
+        // Said here, for every door: the WebDAV and NextCloud ones have no
+        // quota check of their own that could.
+        let refuse = |refusal| {
+            tracing::info!(
+                target: "audit",
+                event = "storage.quota_exceeded",
+                reason,
+                user_id = ?user_id,
+                drive_id = ?drive_id,
+                additional_bytes,
+                "👮🏻‍♂️ write refused: it does not fit the storage quota",
+            );
+            Err(refusal)
+        };
+        // Beyond any quota a counter can hold: no history could make room.
+        let Ok(additional) = i64::try_from(additional_bytes) else {
+            return refuse(refusal);
+        };
         let fits: bool = sqlx::query_scalar("SELECT storage.file_versions_room($1, $2, $3)")
             .bind(drive_id)
             .bind(user_id)
@@ -614,7 +633,7 @@ impl StorageUsageService {
                 DomainError::internal_error("StorageUsage", format!("version room: {e}"))
             })?;
         if !fits {
-            return Err(refusal);
+            return refuse(refusal);
         }
         debug!(
             target: "oxicloud::versions",
@@ -742,6 +761,32 @@ impl StorageUsageService {
             "Tenant",
             "Your organization's storage quota is full",
         ))
+    }
+
+    /// Bytes the current tenant's quota still has room for, `None` without
+    /// one. For the figures a client is SHOWN; the gates above read the
+    /// same columns for themselves. Unreadable counts as no quota, like
+    /// every other quota figure in a listing.
+    ///
+    /// Version history does not count against it (it gives way to new
+    /// content), so neither does it here.
+    pub async fn tenant_quota_room(&self) -> Option<i64> {
+        if !tenant_context::is_multi_tenant() {
+            return None;
+        }
+        let tenant = tenant_context::current()?;
+        let (used, quota): (i64, i64) = sqlx::query_as(
+            "SELECT tu.used_bytes - tu.version_bytes, t.storage_quota_bytes
+               FROM storage.tenant_usage tu
+               JOIN auth.tenants t ON t.id = tu.tenant_id
+              WHERE tu.tenant_id = $1 AND t.storage_quota_bytes IS NOT NULL",
+        )
+        .bind(tenant.0)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .inspect_err(|e| tracing::warn!("could not read the tenant's quota: {e}"))
+        .ok()??;
+        Some((quota - used.max(0)).max(0))
     }
 
     /// Fused pre-upload gate: user envelope + drive cap + tenant quota in

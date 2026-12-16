@@ -48,7 +48,12 @@ CREATE DATABASE $DB OWNER oxi_mt_owner;
 SQL
 rm -rf "$WORK" && mkdir -p "$WORK/storage"
 
-echo "── start server (multi-tenant, runtime role oxi_mt_app)"
+# start_server [NAME=value …]: the server under test, with extra settings.
+SERVER_PID=
+trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+# It finds its locales relative to the repository root.
+start_server() {
+cd "$ROOT"
 env -i PATH="$PATH" HOME="$HOME" \
   OXICLOUD_MULTI_TENANT=true \
   OXICLOUD_DEFAULT_TENANT_HOSTNAMES=platform.test \
@@ -58,18 +63,22 @@ env -i PATH="$PATH" HOME="$HOME" \
   OXICLOUD_JWT_SECRET=test-secret-do-not-use-in-prod-minimum-32-chars \
   OXICLOUD_SERVER_PORT="$PORT" \
   OXICLOUD_ENABLE_AUTH=true OXICLOUD_ENABLE_TRASH=true \
+  OXICLOUD_ENABLE_NEXTCLOUD=true \
   OXICLOUD_RATE_LIMIT_LOGIN_MAX=1000 OXICLOUD_RATE_LIMIT_REFRESH_MAX=1000 \
-  RUST_LOG="warn,audit=info" \
-  "$BIN" >"$WORK/server.log" 2>&1 &
+  RUST_LOG="warn,audit=info" "$@" \
+  "$BIN" >>"$WORK/server.log" 2>&1 &
 SERVER_PID=$!
-trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
 for _ in $(seq 1 90); do
   curl -sf -o /dev/null -H "Host: platform.test" "$BASE/api/config" && break
   kill -0 $SERVER_PID 2>/dev/null || { echo "server exited:"; tail -40 "$WORK/server.log"; exit 1; }
   sleep 1
 done
-
 cd "$HERE"
+}
+
+echo "── start server (multi-tenant, runtime role oxi_mt_app)"
+start_server
+
 echo "── 10 two tenants: upload, list, share, download, isolation, disabled surfaces"
 hurl --test "${VARS[@]}" 10_two_tenants.hurl
 
@@ -316,6 +325,82 @@ for needle in 'tus.access_rejected.*expired' "tus.upload_expired.*$A_UNFINISHED"
 done
 if grep -E "tus.upload_expired.*$B_UNFINISHED" "$WORK/server.log"; then echo "B's unexpired upload was removed"; exit 1; fi
 echo "   ok: 410 at once; the job removed A's row and bytes and nothing of B's"
+
+echo "── 70 WebDAV and the Nextcloud API (M2 phase E)"
+hurl --test "${VARS[@]}" 70_webdav_and_nextcloud.hurl
+# App passwords are rows of their user's tenant.
+db_sql -c "SELECT count(*) FROM auth.app_passwords p JOIN auth.users u ON u.id = p.user_id
+            WHERE p.tenant_id <> u.tenant_id" | grep -qx 0
+db_sql -c "SELECT count(DISTINCT tenant_id) FROM auth.app_passwords
+            WHERE tenant_id IN ('$TENANT_A', '$TENANT_B', '$TENANT_L')" | grep -qx 3
+# The numeric ids clients see were handed out per tenant.
+db_sql -c "SELECT count(*) FROM storage.nextcloud_object_ids n JOIN storage.files f ON f.id = n.object_id
+            WHERE n.tenant_id <> f.tenant_id" | grep -qx 0
+# Chunks of an unfinished upload sit in the tenant's own storage root.
+test "$(cat "$WORK/storage/.tenants/$TENANT_A/.uploads/nextcloud/owner/mt-left/1")" = unfinished
+test ! -e "$WORK/storage/.tenants/$TENANT_B/.uploads/nextcloud/owner/mt-left"
+test ! -e "$WORK/storage/.uploads/nextcloud"
+# Nothing of L's refused uploads was stored.
+db_sql -c "SELECT count(*) FROM storage.files WHERE name LIKE 'too-big%'" | grep -qx 0
+# A password no app password matches is most likely the user's account
+# password, typed into a client: no part of it may reach the log.
+test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: b.test' -u 'owner:Hunter2Typo!zzz' "$BASE/webdav/")" = 401
+for _ in $(seq 1 20); do   # the line is written after the answer
+  grep -q 'auth.login_rejected.*unknown_app_password' "$WORK/server.log" && break; sleep 0.1
+done
+if grep -q 'Hunter2' "$WORK/server.log"; then echo "part of a typed password is in the server log"; exit 1; fi
+# Credentials that cannot be read are refusals like any other: logged.
+test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: b.test' -H 'Authorization: Basic !!' "$BASE/remote.php/dav/files/owner/")" = 401
+test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: b.test' -u 'owner~:x' "$BASE/remote.php/dav/files/owner/")" = 401
+# Whoever holds a pairing's poll token can collect its app password. A poll
+# the server could not read had its whole body logged.
+test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: b.test' -X POST -d 'tokn=PollSecretZZZ' "$BASE/login/v2/poll")" = 400
+sleep 0.5
+if grep -q 'PollSecretZZZ' "$WORK/server.log"; then echo "a poll token is in the server log"; exit 1; fi
+for needle in \
+  'auth.login_rejected.*credential_of_other_tenant' \
+  'auth.login_rejected.*unknown_app_password' \
+  'auth.login_rejected.*account_deactivated' \
+  'app_password.access_rejected.*credential_of_other_tenant' \
+  'nc_login_flow.rejected.*flow_of_other_tenant' \
+  'nc.object_rejected.*object_of_other_tenant.*versions' \
+  'nc.object_rejected.*unknown_object.*versions' \
+  'nc.object_rejected.*object_of_other_tenant.*preview' \
+  'nc.object_rejected.*object_of_other_tenant.*trashbin' \
+  'nc.object_rejected.*unknown_object.*trashbin' \
+  'nc.object_rejected.*object_of_other_tenant.*drive_marker' \
+  'auth.nc_basic_rejected.*drive_not_accessible' \
+  'upload.assembly_rejected.*unknown_session' \
+  'upload.assembly_rejected.*size_mismatch' \
+  'storage.quota_exceeded.*_quota|tenancy.quota_exceeded.*tenant_quota' \
+  'nc.object_rejected.*url_user_mismatch' \
+  'auth.nc_basic_rejected.*malformed_header' \
+  'auth.nc_basic_rejected.*malformed_username' \
+  'tenancy.request_rejected.*destination_on_other_host'; do
+  grep -Eq "$needle" "$WORK/server.log" || { echo "missing audit line: $needle"; exit 1; }
+done
+echo "   ok: credentials, ids and chunks are per tenant; refusals audited"
+
+echo "── 71 WebDAV with every drive at the root, after a restart"
+A_APP=$(curl -sf -X POST "$BASE/api/auth/login" -H "Host: a.test" -H 'Content-Type: application/json' \
+    -d '{"username":"owner","password":"OwnerPasswordA1!"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])' \
+  | xargs -I{} curl -sf -X POST "$BASE/api/auth/app-passwords" -H "Host: a.test" \
+    -H "Authorization: Bearer {}" -H 'Content-Type: application/json' -d '{"label":"drive root"}' \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["password"])')
+kill $SERVER_PID; wait $SERVER_PID 2>/dev/null || true
+start_server OXICLOUD_WEBDAV_DRIVE_LISTING_PREFIX=
+hurl --test "${VARS[@]}" --variable "a_app=$A_APP" 71_webdav_drive_root.hurl
+
+echo "── 72 abandoned chunked uploads: A's is two days old, B's is fresh"
+A_LEFT="$WORK/storage/.tenants/$TENANT_A/.uploads/nextcloud/owner/mt-left"
+touch -d '2 days ago' "$A_LEFT/1" && touch -d '2 days ago' "$A_LEFT"
+hurl --test "${VARS[@]}" 72_chunk_session_expiry.hurl
+for _ in $(seq 1 40); do [ ! -e "$A_LEFT" ] && break; sleep 0.5; done
+test ! -e "$A_LEFT"
+test "$(cat "$WORK/storage/.tenants/$TENANT_B/.uploads/nextcloud/owner/mt-live/1")" = 'still going'
+grep -Eq 'upload.session_expired.*mt-left' "$WORK/server.log" || { echo "missing audit line: upload.session_expired"; exit 1; }
+echo "   ok: the job removed A's chunks and nothing of B's"
 
 echo "── server log: no panics, no blob access without a tenant"
 # (`! grep` would never fail the script: `set -e` ignores a negated command.)

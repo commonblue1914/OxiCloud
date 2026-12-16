@@ -2038,6 +2038,44 @@ mod content_provenance_tests {
         );
     }
 
+    /// Savers who all read the same content and save AT ONCE: one wins, the
+    /// rest are told. The test above hands the statement a hash that is
+    /// already stale; here it goes stale while the statements wait for each
+    /// other's row lock, which is the case WebDAV's check-then-write lost
+    /// (M2 phase E) and every `If-Match` door now leans on.
+    #[tokio::test]
+    async fn of_simultaneous_conditional_saves_exactly_one_lands() {
+        let (pool, scope) = test_pool("cas-race").await;
+        let (folder, drive) = seeded_root(&pool).await;
+        let alice = user(&pool, &scope, "alice").await;
+        let r = Arc::new(repo(pool.clone()));
+
+        for round in 0..10 {
+            let name = format!("race-{round}.txt");
+            let file = file_authored_by(&pool, &scope, folder, drive, alice, &name).await;
+            let savers: Vec<_> = (0..6)
+                .map(|_| {
+                    let r = r.clone();
+                    tokio::spawn(async move {
+                        r.swap_blob_hash(&file.to_string(), HASH_B, 9, None, alice, Some(HASH_A))
+                            .await
+                    })
+                })
+                .collect();
+            let mut landed = 0;
+            for saver in savers {
+                match saver.await.expect("join") {
+                    Ok(_) => landed += 1,
+                    Err(e) => assert!(
+                        matches!(e.kind, crate::domain::errors::ErrorKind::PreconditionFailed),
+                        "a losing save must be a failed precondition: {e:?}"
+                    ),
+                }
+            }
+            assert_eq!(landed, 1, "round {round}: one save, not a lost update");
+        }
+    }
+
     // ── File versions (docs/architecture/file-versions.md) ──────────────
     //
     // The version row is written INSIDE `swap_blob_hash`'s statement, so its

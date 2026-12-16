@@ -738,6 +738,12 @@ HURL_FILES=( \
   "$API_DIR/webdav_patch_consistency.hurl" \
   "$API_DIR/nc_webdav_patch_consistency.hurl" \
   "$API_DIR/nc_webdav_put_gaps.hurl" \
+  # M2 phase E. Own users. File history over the NextCloud API, and the
+  # write rules (chunk order, preconditions, locks, drive quota) on the
+  # WebDAV and NextCloud doors. The If-Match race is in
+  # webdav_if_match_race_check.sh, further down.
+  "$API_DIR/nc_file_versions.hurl" \
+  "$API_DIR/nc_webdav_write_rules.hurl" \
   "$API_DIR/nc_webdav_client_mtime.hurl" \
   "$API_DIR/nc_report_folder_tree_clock.hurl" \
   "$API_DIR/folder_content_clock.hurl" \
@@ -803,6 +809,7 @@ SHELL_CHECKS=(
   "$API_DIR/rechunk_legacy_check.sh"
   "$API_DIR/storage_cleanup_check.sh"
   "$API_DIR/rt_bus_check.sh"
+  "$API_DIR/webdav_if_match_race_check.sh"
 )
 
 if (( LIST_ONLY )); then
@@ -872,6 +879,10 @@ selected rechunk_legacy_check && bash "$API_DIR/rechunk_legacy_check.sh"
 # expires. BEFORE storage_cleanup_check, which requires an empty storage
 # directory at the end and so also proves no upload bytes are left behind.
 if selected tus_resume_check; then bash "$API_DIR/tus_resume_check.sh"; fi
+
+# M2 phase E: a save that lands while a conditional PUT is still sending
+# its body. Before the cleanup check for the same reason.
+if selected webdav_if_match_race_check; then bash "$API_DIR/webdav_if_match_race_check.sh"; fi
 
 selected storage_cleanup_check && bash "$API_DIR/storage_cleanup_check.sh"
 

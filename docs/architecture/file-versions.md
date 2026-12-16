@@ -158,12 +158,31 @@ trash) and it keeps counting, like the trashed file itself.
 - Not visitor-reachable: a share link opens the current content only.
 - Mounted only when versioning is on (`routes.rs`); off is a 404.
 
+## NextCloud clients
+
+`/remote.php/dav/versions/{user}/…` is the same history for NextCloud
+clients (`interfaces/nextcloud/versions_handler.rs`; M2 phase E). Same
+service calls, so the same permissions: Read to list and download, Update
+to restore. `files.versioning` in the capabilities says whether it is on.
+
+| Request | Answer |
+|---|---|
+| `PROPFIND versions/{fileid}` | 207: the collection, then its versions, newest first. `Depth: 0` the collection only |
+| `GET`, `HEAD versions/{fileid}/{name}` | the version's bytes, as an attachment |
+| `MOVE`, `COPY versions/{fileid}/{name}` with `Destination: …/versions/{user}/restore/{anything}` | restores it: 201. A WebDAV lock on the file refuses it (423) |
+| other methods | 405: labels and deletion are offered over REST only |
+| an id or name that is not there, or not the caller's to read | 404, one body for all of them; audit `nc.object_rejected` |
+
+A version is named by the modification time of its content in Unix
+seconds, because clients display the name as a date and the Android
+client rebuilds the URL from `getlastmodified`. When two versions of a
+file share a second, each gets `{seconds}-{first 8 of its id}` and the
+bare name is 404: guessing which one was meant could restore the wrong
+bytes.
+
 ## Not yet
 
-- No web UI panel (server only in this phase).
-- NextCloud's versions DAV endpoint (`/remote.php/dav/versions/…`), which
-  the desktop client and the NextCloud web UI use, is phase E with the
-  rest of the DAV surface.
+- No web UI panel.
 - No per-tenant retention override; the configuration is instance-wide.
 - No Range requests on version downloads.
 
