@@ -837,7 +837,7 @@ export type CompleteUploadResponse = {
  * Default is [`ConflictPolicy::Fail`] (`409 AlreadyExists`, preserving the
  * existing idempotent-upload semantics for identical content).
  */
-export type ConflictPolicy = 'fail' | 'rename';
+export type ConflictPolicy = 'fail' | 'rename' | 'replace';
 
 export type ContactDto = {
     address: Array<AddressDto>;
@@ -2445,6 +2445,18 @@ export type EmailDto = {
     email: string;
     is_primary: boolean;
     type: string;
+};
+
+export type ExpiredUploadsClearedDto = {
+    /**
+     * Expired uploads whose bytes could not be removed; they are kept
+     * and the cleanup job reports them.
+     */
+    failed: number;
+    /**
+     * Expired uploads removed (bytes and record).
+     */
+    removed: number;
 };
 
 /**
@@ -6893,6 +6905,49 @@ export type TrashedItemDto = {
     trashed_at: string;
 };
 
+/**
+ * One unfinished resumable upload.
+ */
+export type UnfinishedUploadDto = {
+    created_at: string;
+    expired: boolean;
+    expires_at: string;
+    /**
+     * Target file, for an upload that is a new version of it.
+     */
+    file_id?: string | null;
+    filename: string;
+    /**
+     * Target folder, for an upload that creates a file.
+     */
+    folder_id?: string | null;
+    id: string;
+    /**
+     * Declared total size in bytes.
+     */
+    length: number;
+    /**
+     * Bytes received so far.
+     */
+    offset: number;
+    /**
+     * `active` or `completing`.
+     */
+    state: string;
+    /**
+     * The user who created it (the only one who can continue it).
+     */
+    user_id: string;
+};
+
+export type UnfinishedUploadListDto = {
+    items: Array<UnfinishedUploadDto>;
+    /**
+     * Pass as `after` to read the next page; absent on the last page.
+     */
+    next_after?: string | null;
+};
+
 export type UnreadCountDto = {
     unread_count: number;
 };
@@ -9796,6 +9851,126 @@ export type GetOwnTenantStorageResponses = {
 };
 
 export type GetOwnTenantStorageResponse = GetOwnTenantStorageResponses[keyof GetOwnTenantStorageResponses];
+
+export type ClearExpiredUploadsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * Must be `true`: only expired uploads can be removed in bulk.
+         */
+        expired?: boolean | null;
+    };
+    url: '/api/admin/tenant/uploads';
+};
+
+export type ClearExpiredUploadsErrors = {
+    /**
+     * `expired=true` is required
+     */
+    400: ApiErrorBody;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type ClearExpiredUploadsError = ClearExpiredUploadsErrors[keyof ClearExpiredUploadsErrors];
+
+export type ClearExpiredUploadsResponses = {
+    /**
+     * Every expired upload of this tenant was removed (or counted as failed)
+     */
+    200: ExpiredUploadsClearedDto;
+};
+
+export type ClearExpiredUploadsResponse = ClearExpiredUploadsResponses[keyof ClearExpiredUploadsResponses];
+
+export type ListUnfinishedUploadsData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * `true`: only expired uploads. `false`: only live ones. Absent: both.
+         */
+        expired?: boolean | null;
+        /**
+         * Upload id to continue after (from `next_after`).
+         */
+        after?: string | null;
+        /**
+         * Page size, 1 to 1000 (default 200).
+         */
+        limit?: number | null;
+    };
+    url: '/api/admin/tenant/uploads';
+};
+
+export type ListUnfinishedUploadsErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type ListUnfinishedUploadsResponses = {
+    /**
+     * Unfinished resumable uploads of this tenant, every user's, in id order
+     */
+    200: UnfinishedUploadListDto;
+};
+
+export type ListUnfinishedUploadsResponse = ListUnfinishedUploadsResponses[keyof ListUnfinishedUploadsResponses];
+
+export type RemoveUnfinishedUploadData = {
+    body?: never;
+    path: {
+        /**
+         * Upload id
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/admin/tenant/uploads/{id}';
+};
+
+export type RemoveUnfinishedUploadErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+    /**
+     * No unfinished upload with this id in this tenant
+     */
+    404: ApiErrorBody;
+    /**
+     * The upload is being completed right now
+     */
+    423: ApiErrorBody;
+};
+
+export type RemoveUnfinishedUploadError = RemoveUnfinishedUploadErrors[keyof RemoveUnfinishedUploadErrors];
+
+export type RemoveUnfinishedUploadResponses = {
+    /**
+     * The upload and its bytes are removed
+     */
+    204: void;
+};
+
+export type RemoveUnfinishedUploadResponse = RemoveUnfinishedUploadResponses[keyof RemoveUnfinishedUploadResponses];
 
 export type TransferOwnershipData = {
     body: TransferOwnershipDto;
@@ -13236,7 +13411,7 @@ export type ListRecentChangesResponse = ListRecentChangesResponses[keyof ListRec
 
 export type UploadFileWithThumbnailsData = {
     /**
-     * File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename)
+     * File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename | replace; replace stores the upload as new content of the file holding the name and needs update permission on it)
      */
     body?: unknown;
     path?: never;
@@ -13349,7 +13524,7 @@ export type DownloadFileResponse = DownloadFileResponses[keyof DownloadFileRespo
 
 export type ReplaceFileContentData = {
     /**
-     * Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match)
+     * Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match) and optional on_stale (fail | conflicted_copy, also accepted as the X-OxiCloud-On-Stale header; conflicted_copy keeps a stale update next to the file and answers 201)
      */
     body?: unknown;
     path: {
@@ -13388,6 +13563,10 @@ export type ReplaceFileContentResponses = {
      * File content replaced (preserves file ID, shares, and favorites)
      */
     200: FileDto;
+    /**
+     * on_stale=conflicted_copy and the file had changed: the upload was stored next to it as a conflicted copy (the body is that new file; the addressed file is untouched)
+     */
+    201: FileDto;
 };
 
 export type ReplaceFileContentResponse = ReplaceFileContentResponses[keyof ReplaceFileContentResponses];
@@ -16815,6 +16994,213 @@ export type CreateUploadResponses = {
 };
 
 export type CreateUploadResponse = CreateUploadResponses[keyof CreateUploadResponses];
+
+export type TusOptionsData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/uploads/tus';
+};
+
+export type TusOptionsResponses = {
+    /**
+     * Capabilities, in headers
+     */
+    204: void;
+};
+
+export type TusOptionsResponse = TusOptionsResponses[keyof TusOptionsResponses];
+
+export type TusCreateData = {
+    /**
+     * Optional first bytes of the upload
+     */
+    body?: unknown;
+    path?: never;
+    query?: never;
+    url: '/api/uploads/tus';
+};
+
+export type TusCreateErrors = {
+    /**
+     * Missing or malformed headers
+     */
+    400: ApiErrorBody;
+    /**
+     * Target folder or file not found or not writable by the caller
+     */
+    404: ApiErrorBody;
+    /**
+     * The name is taken and on_conflict is `fail`
+     */
+    409: ApiErrorBody;
+    /**
+     * Unsupported `Tus-Resumable`, or the file changed since `base_hash`
+     */
+    412: ApiErrorBody;
+    /**
+     * `Upload-Length` above `Tus-Max-Size` (only when the operator set a cap)
+     */
+    413: ApiErrorBody;
+    /**
+     * `Upload-Checksum` does not match the body, or the completed content does not match the `checksum` in `Upload-Metadata`
+     */
+    460: ApiErrorBody;
+    /**
+     * Quota, or the budget for unfinished uploads, exceeded
+     */
+    507: ApiErrorBody;
+};
+
+export type TusCreateError = TusCreateErrors[keyof TusCreateErrors];
+
+export type TusCreateResponses = {
+    /**
+     * Upload created; its URL is in `Location`
+     */
+    201: unknown;
+};
+
+export type TusDeleteData = {
+    body?: never;
+    path: {
+        /**
+         * Upload id
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/uploads/tus/{id}';
+};
+
+export type TusDeleteErrors = {
+    /**
+     * No such upload for this caller
+     */
+    404: ApiErrorBody;
+    /**
+     * Unsupported `Tus-Resumable`
+     */
+    412: ApiErrorBody;
+    /**
+     * The upload is being completed right now
+     */
+    423: ApiErrorBody;
+};
+
+export type TusDeleteError = TusDeleteErrors[keyof TusDeleteErrors];
+
+export type TusDeleteResponses = {
+    /**
+     * Upload removed
+     */
+    204: void;
+};
+
+export type TusDeleteResponse = TusDeleteResponses[keyof TusDeleteResponses];
+
+export type TusHeadData = {
+    body?: never;
+    path: {
+        /**
+         * Upload id
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/uploads/tus/{id}';
+};
+
+export type TusHeadErrors = {
+    /**
+     * No such upload for this caller
+     */
+    404: unknown;
+    /**
+     * The upload has expired
+     */
+    410: unknown;
+    /**
+     * Unsupported `Tus-Resumable`
+     */
+    412: unknown;
+};
+
+export type TusHeadResponses = {
+    /**
+     * Offset, in headers
+     */
+    200: unknown;
+};
+
+export type TusPatchData = {
+    /**
+     * The next bytes of the upload
+     */
+    body?: unknown;
+    path: {
+        /**
+         * Upload id
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/uploads/tus/{id}';
+};
+
+export type TusPatchErrors = {
+    /**
+     * Malformed request, or the body ended early
+     */
+    400: ApiErrorBody;
+    /**
+     * No such upload for this caller
+     */
+    404: ApiErrorBody;
+    /**
+     * `Upload-Offset` mismatch, or the name is taken at completion
+     */
+    409: ApiErrorBody;
+    /**
+     * The upload has expired
+     */
+    410: ApiErrorBody;
+    /**
+     * Unsupported `Tus-Resumable`, or the file changed since `base_hash`
+     */
+    412: ApiErrorBody;
+    /**
+     * More bytes than the upload has room for
+     */
+    413: ApiErrorBody;
+    /**
+     * Wrong `Content-Type`
+     */
+    415: ApiErrorBody;
+    /**
+     * Another request is completing this upload
+     */
+    423: ApiErrorBody;
+    /**
+     * `Upload-Checksum` does not match the body
+     */
+    460: ApiErrorBody;
+    /**
+     * Quota exceeded at completion
+     */
+    507: ApiErrorBody;
+};
+
+export type TusPatchError = TusPatchErrors[keyof TusPatchErrors];
+
+export type TusPatchResponses = {
+    /**
+     * Bytes stored; new offset in `Upload-Offset`
+     */
+    204: void;
+};
+
+export type TusPatchResponse = TusPatchResponses[keyof TusPatchResponses];
 
 export type CancelUploadData = {
     body?: never;

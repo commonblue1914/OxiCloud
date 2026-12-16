@@ -235,15 +235,20 @@ pub struct StorageConfig {
     /// be far tighter than the whole-file cap and prevents one HTTP request
     /// from monopolising server memory or disk. Env: `OXICLOUD_CHUNK_MAX_BYTES`.
     pub chunk_max_bytes: usize,
-    /// Maximum size of a single non-chunked PUT body, in bytes (default:
-    /// 1 GiB). Set below `max_upload_size` so files larger than this are
-    /// pushed onto the chunked-upload protocol (`/api/uploads/…` or
-    /// `/dav/uploads/…`) — which is resilient to mid-transfer failures,
-    /// resumable, and bounded per-request by `chunk_max_bytes`. Without
-    /// this cap a 10 GB direct PUT spools 10 GB to disk in a single
-    /// request; a connection drop at 95 % loses everything. The server
-    /// returns 413 with a "use chunked upload" hint when a direct PUT
-    /// exceeds this cap. Env: `OXICLOUD_DIRECT_PUT_MAX_BYTES`.
+    /// Maximum size of a single non-chunked PUT body, in bytes, on the two
+    /// WebDAV doors (`/webdav/…`, `/remote.php/dav/files/…`). `0` = no cap
+    /// (default since 2026-12-07, as in OpenCloud: only the quota bounds a
+    /// PUT). The body is streamed into the chunk store, never buffered, so
+    /// no cap is needed for the server's own safety.
+    ///
+    /// An operator may still set one (it was 1 GiB before) to push large
+    /// files onto a resumable protocol (tus at `/api/uploads/tus`, or
+    /// Nextcloud chunking at `/dav/uploads/…`): a single PUT cannot be
+    /// resumed, so a connection drop at 95 % sends everything again. Plain
+    /// WebDAV clients (rclone, Finder, Windows) have no chunked protocol,
+    /// and for them a cap is a hard limit on file size. Above a set cap
+    /// the server answers 413. Read it through [`Self::direct_put_limit`].
+    /// Env: `OXICLOUD_DIRECT_PUT_MAX_BYTES`.
     pub direct_put_max_bytes: usize,
     /// Root directory for chunked-upload sessions. When `Some`, chunks land
     /// under `{chunk_dir}/{upload_id}/` (REST) and
@@ -254,6 +259,26 @@ pub struct StorageConfig {
     /// at fast storage (NVMe) accelerates the chunk-write + assembly loop
     /// independently of where final blobs live. Env: `OXICLOUD_CHUNK_DIR`.
     pub chunk_dir: Option<PathBuf>,
+    /// Seconds a resumable (tus) upload is kept after its CREATION before
+    /// it expires (default: 86400 = 24 h, OpenCloud's
+    /// `STORAGE_USERS_UPLOAD_EXPIRATION`). The deadline is fixed: sending
+    /// bytes does not extend it. Sent to clients as `Upload-Expires`.
+    /// Env: `OXICLOUD_TUS_UPLOAD_TTL_SECS`.
+    pub tus_upload_ttl_secs: u64,
+    /// Largest resumable (tus) upload in bytes; `0` = no cap (default, as
+    /// in OpenCloud: only the quotas bound an upload). Independent of
+    /// `max_upload_size`, which keeps bounding every other upload door.
+    /// Env: `OXICLOUD_TUS_MAX_UPLOAD_SIZE`.
+    pub tus_max_upload_size: u64,
+    /// Cap on the SUM of the declared lengths of one user's unfinished
+    /// resumable uploads; `0` = no cap (default, as in OpenCloud). When
+    /// set it bounds the scratch disk one account can hold, and an upload
+    /// longer than it can never be created.
+    /// Env: `OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_USER`.
+    pub tus_max_inflight_bytes_per_user: u64,
+    /// Same cap over a whole tenant; `0` = no cap (default). Env:
+    /// `OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_TENANT`.
+    pub tus_max_inflight_bytes_per_tenant: u64,
     /// Interval (seconds) of the background sweep that reconciles every user's
     /// cached `storage_used_bytes` with the real sum of their files. Keeps the
     /// quota fresh for all mutations without recomputing on the request path.
@@ -1370,6 +1395,17 @@ fn synthesize_default_from_legacy_vars() -> Result<NamedStorageEntry, String> {
     })
 }
 
+impl StorageConfig {
+    /// The cap on a single WebDAV PUT body as a number to compare against:
+    /// `direct_put_max_bytes`, or no limit when that is `0`.
+    pub fn direct_put_limit(&self) -> usize {
+        match self.direct_put_max_bytes {
+            0 => usize::MAX,
+            cap => cap,
+        }
+    }
+}
+
 impl Default for StorageConfig {
     fn default() -> Self {
         // Architecture-appropriate max upload size to avoid overflow on 32-bit systems
@@ -1388,8 +1424,12 @@ impl Default for StorageConfig {
             sync_log_max_rows_per_collection: 20_000,
             max_upload_size: MAX_UPLOAD_SIZE,
             chunk_max_bytes: 100 * 1024 * 1024, // 100 MB — sane upper bound for a single chunked-upload PUT
-            direct_put_max_bytes: 1024 * 1024 * 1024, // 1 GiB — pushes larger uploads onto the chunked protocol
+            direct_put_max_bytes: 0,            // no cap: quota-bound, as in OpenCloud
             chunk_dir: None,
+            tus_upload_ttl_secs: 24 * 60 * 60,
+            tus_max_upload_size: 0,
+            tus_max_inflight_bytes_per_user: 0,
+            tus_max_inflight_bytes_per_tenant: 0,
             usage_reconcile_secs: 600, // 10 minutes
             tree_etag_flush_ms: 500,
             legacy_rechunk_enabled: true,
@@ -5358,6 +5398,27 @@ impl AppConfig {
             && !dir.trim().is_empty()
         {
             config.storage.chunk_dir = Some(PathBuf::from(dir.trim()));
+        }
+
+        // Resumable (tus) uploads: expiry and the budgets for unfinished
+        // uploads. See docs/architecture/resumable-uploads.md.
+        if let Ok(Ok(val)) = env::var("OXICLOUD_TUS_UPLOAD_TTL_SECS").map(|v| v.parse::<u64>())
+            && val > 0
+        {
+            config.storage.tus_upload_ttl_secs = val;
+        }
+        if let Ok(Ok(val)) = env::var("OXICLOUD_TUS_MAX_UPLOAD_SIZE").map(|v| v.parse::<u64>()) {
+            config.storage.tus_max_upload_size = val;
+        }
+        if let Ok(Ok(val)) =
+            env::var("OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_USER").map(|v| v.parse::<u64>())
+        {
+            config.storage.tus_max_inflight_bytes_per_user = val;
+        }
+        if let Ok(Ok(val)) =
+            env::var("OXICLOUD_TUS_MAX_INFLIGHT_BYTES_PER_TENANT").map(|v| v.parse::<u64>())
+        {
+            config.storage.tus_max_inflight_bytes_per_tenant = val;
         }
 
         // Background storage-usage reconciliation interval

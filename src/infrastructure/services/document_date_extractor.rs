@@ -63,6 +63,24 @@ const MAX_PDF_PARSE_BYTES: u64 = 64 * 1024 * 1024;
 /// falls through to the content clock. Never guess a date; see
 /// `docs/architecture/dates.md` § When creation date is unknown.
 pub fn extract(path: &Path, mime_type: &str) -> Option<DateTime<Utc>> {
+    // Cheap refusal before touching the file, as before.
+    document_format::classify("", mime_type)?.creation_date_source()?;
+    let file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    extract_from(file, len, mime_type)
+}
+
+/// [`extract`] over any seekable source of `len` bytes.
+///
+/// What production uses: the source is a `BlobSeekReader`, so the windows
+/// below (one zip entry behind the central directory, or the two ends of a
+/// PDF) are fetched from the blob store as ranges and the document is never
+/// copied to the temp directory.
+pub fn extract_from<R: Read + Seek>(
+    mut reader: R,
+    len: u64,
+    mime_type: &str,
+) -> Option<DateTime<Utc>> {
     // The name is empty on purpose: by the time extraction runs, `mime_type`
     // has been through `mime_detect::refine_content_type`, so a `.docx` that
     // arrived as `application/octet-stream` already carries its real type.
@@ -72,10 +90,10 @@ pub fn extract(path: &Path, mime_type: &str) -> Option<DateTime<Utc>> {
 
     match catch_unwind(AssertUnwindSafe(|| match source {
         CreationDateSource::OoxmlCoreProps => {
-            zipped_property(path, "docProps/core.xml", b"created")
+            zipped_property(&mut reader, "docProps/core.xml", b"created")
         }
-        CreationDateSource::OdfMeta => zipped_property(path, "meta.xml", b"creation-date"),
-        CreationDateSource::PdfTrailer => pdf_creation_date(path),
+        CreationDateSource::OdfMeta => zipped_property(&mut reader, "meta.xml", b"creation-date"),
+        CreationDateSource::PdfTrailer => pdf_creation_date(&mut reader, len),
     })) {
         Ok(found) => found,
         Err(_) => {
@@ -91,19 +109,21 @@ pub fn extract(path: &Path, mime_type: &str) -> Option<DateTime<Utc>> {
 
 /// Pull one dated element out of a single zip entry.
 ///
-/// Opens the archive over the FILE rather than a byte buffer: `ZipArchive`
-/// needs `Seek`, which a `File` already is, so reading one small entry out of
-/// a 300 MB `.xlsx` costs the central directory plus that entry — not the
-/// whole archive in RAM.
+/// Opens the archive over the seekable SOURCE rather than a byte buffer, so
+/// reading one small entry out of a 300 MB `.xlsx` costs the central
+/// directory plus that entry — not the whole archive in RAM.
 ///
 /// `local_name` is matched without its namespace prefix, because the prefix
 /// is a document-local choice: the same property is `dcterms:created` in OOXML
 /// written by Word and `created` with a default namespace elsewhere, and ODF
 /// writes `meta:creation-date`. Matching the suffix is what makes one parser
 /// serve both.
-fn zipped_property(path: &Path, entry: &str, local_name: &[u8]) -> Option<DateTime<Utc>> {
-    let file = File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(BufReader::new(file)).ok()?;
+fn zipped_property<R: Read + Seek>(
+    source: R,
+    entry: &str,
+    local_name: &[u8],
+) -> Option<DateTime<Utc>> {
+    let mut archive = zip::ZipArchive::new(BufReader::new(source)).ok()?;
     let entry = archive.by_name(entry).ok()?;
 
     let reader = BufReader::new(entry.take(MAX_METADATA_ENTRY_BYTES));
@@ -159,23 +179,26 @@ fn local_suffix(name: &[u8]) -> &[u8] {
 /// If a revised document has several `/CreationDate` entries, the LAST one in
 /// the file wins: PDF appends revisions, so the latest trailer is the live
 /// one.
-fn pdf_creation_date(path: &Path) -> Option<DateTime<Utc>> {
-    if let Some(found) = pdf_creation_date_scanned(path) {
+fn pdf_creation_date<R: Read + Seek>(source: &mut R, len: u64) -> Option<DateTime<Utc>> {
+    if let Some(found) = pdf_creation_date_scanned(source, len) {
         return Some(found);
     }
-    pdf_creation_date_parsed(path)
+    pdf_creation_date_parsed(source, len)
 }
 
 /// Pass 1 — the fixed window scan.
-fn pdf_creation_date_scanned(path: &Path) -> Option<DateTime<Utc>> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-
+fn pdf_creation_date_scanned<R: Read + Seek>(source: &mut R, len: u64) -> Option<DateTime<Utc>> {
     let mut window = |from: u64, size: usize| -> Option<Vec<u8>> {
-        file.seek(SeekFrom::Start(from)).ok()?;
-        let mut buf = vec![0u8; size];
-        let read = file.read(&mut buf).ok()?;
-        buf.truncate(read);
+        source.seek(SeekFrom::Start(from)).ok()?;
+        // `take` + `read_to_end`, not one `read`: a source may return less
+        // than it was asked for (a blob is served in blocks), and a window
+        // cut short at a block boundary would hide the date behind it.
+        let mut buf = Vec::with_capacity(size);
+        source
+            .by_ref()
+            .take(size as u64)
+            .read_to_end(&mut buf)
+            .ok()?;
         Some(buf)
     };
 
@@ -215,11 +238,20 @@ fn pdf_creation_date_scanned(path: &Path) -> Option<DateTime<Utc>> {
 /// Still inside the caller's `catch_unwind`, and that is not belt-and-braces:
 /// `text_extractor::extract_pdf` needs its own guard because `pdf_extract`
 /// panics on malformed input, and `lopdf` is the parser underneath it.
-fn pdf_creation_date_parsed(path: &Path) -> Option<DateTime<Utc>> {
-    if std::fs::metadata(path).ok()?.len() > MAX_PDF_PARSE_BYTES {
+fn pdf_creation_date_parsed<R: Read + Seek>(source: &mut R, len: u64) -> Option<DateTime<Utc>> {
+    if len > MAX_PDF_PARSE_BYTES {
         return None;
     }
-    let doc = lopdf::Document::load(path).ok()?;
+    // The object model wants the whole document; the gate above is what
+    // bounds this buffer, and `take` holds it to that even if `len` lied.
+    source.seek(SeekFrom::Start(0)).ok()?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    source
+        .by_ref()
+        .take(MAX_PDF_PARSE_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let doc = lopdf::Document::load_mem(&bytes).ok()?;
     // `/Info` is normally an indirect reference, but a direct dictionary is
     // legal and some producers emit one.
     let info = doc.trailer.get(b"Info").ok()?;
@@ -494,6 +526,75 @@ mod tests {
         zip.finish().expect("finish zip");
     }
 
+    fn open(path: &Path) -> (File, u64) {
+        let file = File::open(path).expect("open fixture");
+        let len = file.metadata().expect("stat fixture").len();
+        (file, len)
+    }
+
+    fn scanned(path: &Path) -> Option<DateTime<Utc>> {
+        let (mut file, len) = open(path);
+        pdf_creation_date_scanned(&mut file, len)
+    }
+
+    fn parsed(path: &Path) -> Option<DateTime<Utc>> {
+        let (mut file, len) = open(path);
+        pdf_creation_date_parsed(&mut file, len)
+    }
+
+    /// A source that hands out at most `step` bytes per `read`, as a blob
+    /// read in blocks does at every block boundary.
+    struct ShortReads<R> {
+        inner: R,
+        step: usize,
+    }
+
+    impl<R: Read> Read for ShortReads<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = buf.len().min(self.step);
+            self.inner.read(&mut buf[..n])
+        }
+    }
+
+    impl<R: Seek> Seek for ShortReads<R> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    /// Every committed fixture gives the same date through a source that
+    /// returns short reads as through a file.
+    ///
+    /// Production no longer parses a temp copy of the document but a
+    /// `BlobSeekReader`, whose `read` stops at each 1 MiB block boundary.
+    /// A `File` almost never returns a short read, so code that assumed one
+    /// `read` fills the buffer passed every test here while silently
+    /// truncating the PDF trailer window in production: the date sits in
+    /// the last bytes of the window, exactly the part cut off.
+    #[test]
+    fn a_source_with_short_reads_gives_the_same_dates() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for (name, mime) in [
+            (
+                "doc-date.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("doc-date.odt", "application/vnd.oasis.opendocument.text"),
+            ("doc-date.pdf", "application/pdf"),
+            ("doc-date-objstm.pdf", "application/pdf"),
+        ] {
+            let path = dir.join(name);
+            let want = extract(&path, mime);
+            assert!(want.is_some(), "{name} has a date");
+            let (file, len) = open(&path);
+            let short = ShortReads {
+                inner: file,
+                step: 7,
+            };
+            assert_eq!(extract_from(short, len, mime), want, "{name}");
+        }
+    }
+
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("oxicloud-dde-{}-{name}", std::process::id()))
     }
@@ -686,14 +787,14 @@ mod tests {
         // The cheap pass answers for the plain one — which is why it stays
         // first and the parse is only a fallback.
         assert_eq!(
-            pdf_creation_date_scanned(&plain).map(|d| d.timestamp()),
+            scanned(&plain).map(|d| d.timestamp()),
             Some(1_551_694_920),
             "the window scan stopped finding an uncompressed /Info",
         );
 
         // And is blind to the compressed one.
         assert_eq!(
-            pdf_creation_date_scanned(&objstm),
+            scanned(&objstm),
             None,
             "the scan found a deflated /CreationDate, so this fixture is not \
              actually compressed and proves nothing",
@@ -701,7 +802,7 @@ mod tests {
 
         // Which the object-model pass reads.
         assert_eq!(
-            pdf_creation_date_parsed(&objstm).map(|d| d.timestamp()),
+            parsed(&objstm).map(|d| d.timestamp()),
             Some(1_699_346_700),
             "lopdf did not resolve /Info out of the object stream",
         );

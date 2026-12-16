@@ -41,6 +41,8 @@ pub mod subject_group_handler;
 pub(crate) mod sync_collection;
 pub mod tenant_quota_handler;
 pub mod trash_handler;
+pub mod tus_admin_handler;
+pub mod tus_handler;
 pub mod users_handler;
 pub mod webdav_handler;
 pub mod wopi_handler;

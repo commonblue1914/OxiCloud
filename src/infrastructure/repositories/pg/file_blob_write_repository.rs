@@ -157,6 +157,39 @@ impl FileBlobWriteRepository {
         self.dedup.release_uncommitted(blob_hash).await;
     }
 
+    /// Take one MORE reference on a blob the caller already holds one on.
+    ///
+    /// Every write method here consumes the caller's reference and
+    /// releases it when the write is refused. A caller with a fallback
+    /// for a refusal (store as a conflicted copy, or as new content of
+    /// the file that holds the name) needs the content to stay referenced
+    /// across that refusal: it takes this second reference first and
+    /// hands back whichever one it did not use with
+    /// [`Self::release_uncommitted_blob`].
+    pub async fn hold_extra_blob_reference(&self, blob_hash: &str) -> Result<(), DomainError> {
+        self.dedup.add_reference(blob_hash).await
+    }
+
+    /// The live file that holds `name` in `folder_id`, if any. `name` is
+    /// NFC-normalized like every stored name.
+    pub async fn find_file_id_by_name(
+        &self,
+        folder_id: &str,
+        name: &str,
+    ) -> Result<Option<String>, DomainError> {
+        let name = normalize_storage_name_owned(name.to_string());
+        sqlx::query_scalar::<_, String>(
+            "SELECT id::text FROM storage.files
+              WHERE folder_id = $1::uuid AND name = $2 AND NOT is_trashed
+              LIMIT 1",
+        )
+        .bind(folder_id)
+        .bind(&name)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("name lookup: {e}")))
+    }
+
     /// Creates a stub instance for testing — never hits PG.
     #[cfg(test)]
     pub fn new_stub() -> Self {
@@ -978,7 +1011,11 @@ impl FileWritePort for FileBlobWriteRepository {
         on_conflict: ConflictPolicy,
     ) -> Result<File, DomainError> {
         match on_conflict {
-            ConflictPolicy::Fail => {
+            // `Replace` needs an authorization decision on the file that
+            // holds the name, which is the service's to take
+            // (`FileUploadService::save_new_file_resolving`). Here it is
+            // the plain insert, and the collision is reported as it is.
+            ConflictPolicy::Fail | ConflictPolicy::Replace => {
                 self.save_file_with_blob_impl(
                     name,
                     folder_id,

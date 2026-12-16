@@ -57,6 +57,7 @@ Content-Type: application/json
 HTTP 201
 [Captures]
 mount_id: jsonpath "$.mount_folder_id"
+mount_id_b64: jsonpath "$.mount_folder_id" utf8Encode base64Encode
 
 
 # ─────────────────────────────────────────────────────────────
@@ -117,6 +118,23 @@ file_id: jsonpath "$.id"
 [Asserts]
 jsonpath "$.id" startsWith "ext:"
 jsonpath "$.folder_id" == "{{sub_id}}"
+
+
+# M2 phase D — the tus door does not write into a mount. The mount root
+# is an ordinary folder UUID, so without this refusal the upload would be
+# stored in OxiCloud's own storage under a folder whose listing comes
+# from the provider: accepted, counted on quota, and never visible.
+# ("hello.txt" = aGVsbG8udHh0.)
+POST {{base_url}}/api/uploads/tus
+Authorization: Bearer {{token}}
+Tus-Resumable: 1.0.0
+Upload-Length: 32
+Upload-Metadata: filename aGVsbG8udHh0,folder_id {{mount_id_b64}}
+
+HTTP 400
+[Asserts]
+header "Location" not exists
+jsonpath "$.message" contains "external mount"
 
 
 # Folder metadata + listing of the `ext:` subfolder.

@@ -29,6 +29,7 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::file_ports::FileRetrievalUseCase;
 use crate::application::ports::file_ports::{FileManagementUseCase, FileUploadUseCase};
 use crate::application::ports::folder_ports::FolderUseCase;
+use crate::application::ports::resumable_upload_ports::StalePolicy;
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::file_retrieval_service::FileRetrievalService;
 use crate::application::services::file_upload_service::FileUploadService;
@@ -1955,7 +1956,8 @@ async fn handle_put(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let max_upload = state.core.config.storage.direct_put_max_bytes;
+    let on_stale = upload_ingest::on_stale_from_headers(req.headers())?;
+    let max_upload = state.core.config.storage.direct_put_limit();
 
     // `drive_id` is the path-lookup scope post-D0 — resolve once from
     // the caller's default drive, reused by the resolver checks below
@@ -1975,6 +1977,7 @@ async fn handle_put(
     // defence-in-depth existence-proof (see project_webdav_authz_second_audit).
     let mut file_existed = false;
     let mut current_etag: Option<String> = None;
+    let mut existing_file_id: Option<String> = None;
     if let Some(resolver) = &state.path_resolver {
         match resolver.resolve_path_in_drive(&path, drive_id).await {
             Ok(ResolvedResource::File(f)) => {
@@ -1990,6 +1993,7 @@ async fn handle_put(
                     .await?;
                 file_existed = true;
                 current_etag = Some(f.etag.clone());
+                existing_file_id = Some(f.id.clone());
             }
             Ok(ResolvedResource::Folder(_)) => {
                 return Err(AppError::bad_request("Cannot PUT to a directory"));
@@ -2061,10 +2065,16 @@ async fn handle_put(
             "If-None-Match — resource already exists with that ETag",
         ));
     }
+    // A stale `If-Match` is 412 unless the client asked for the upload to
+    // be kept next to the file (`X-OxiCloud-On-Stale: conflicted_copy`).
+    let mut stale_copy_of: Option<String> = None;
     if let Some(ref value) = if_match
         && if_match_precondition_fails(value, current_etag.as_deref())
     {
-        return Err(AppError::precondition_failed("If-Match — ETag mismatch"));
+        match (on_stale, existing_file_id.take()) {
+            (StalePolicy::ConflictedCopy, Some(file_id)) => stale_copy_of = Some(file_id),
+            _ => return Err(AppError::precondition_failed("If-Match — ETag mismatch")),
+        }
     }
 
     // ── Streaming ingest ──────────────────────────────────────────────
@@ -2096,6 +2106,19 @@ async fn handle_put(
             err.message,
             "QuotaExceeded",
         ));
+    }
+
+    if let Some(file_id) = stale_copy_of {
+        let copy = file_upload_service
+            .save_stale_as_conflicted_copy_with_perms(
+                user.id,
+                &file_id,
+                ingested.stored(),
+                None,
+                &user.username,
+            )
+            .await?;
+        return Ok(upload_ingest::conflicted_copy_put_response(&copy));
     }
 
     // ── Atomic store ──────────────────────────────────────────────────
@@ -2415,7 +2438,7 @@ async fn handle_patch(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_string();
-    let max_upload = state.core.config.storage.direct_put_max_bytes;
+    let max_upload = state.core.config.storage.direct_put_limit();
 
     let scope = resolve_webdav_scope_or_405(&state, user.id, &path).await?;
     let drive_id = scope.drive_id;

@@ -18,6 +18,7 @@ use crate::application::ports::file_ports::{
     OptimizedFileContent, RangeContent,
 };
 use crate::application::ports::folder_ports::FolderUseCase;
+use crate::application::ports::resumable_upload_ports::{SaveKind, StalePolicy};
 use crate::application::ports::storage_ports::{FileReadPort, StorageUsagePort};
 use crate::application::ports::thumbnail_ports::ThumbnailPort;
 use crate::application::services::external_mount_router::ResolvedId;
@@ -123,7 +124,7 @@ impl FileHandler {
     /// Parse and validate client-asserted `source_modified_at` (epoch
     /// milliseconds) against the server's clock trust bounds, emitting an
     /// audit line on rejection.
-    fn parse_source_mtime_millis(
+    pub(crate) fn parse_source_mtime_millis(
         millis: i64,
         user_id: uuid::Uuid,
         audit_event: &'static str,
@@ -422,10 +423,11 @@ impl FileHandler {
                         ResolvedId::Regular => (None, NodeId::default()),
                     };
                     if let Some(cfg) = mount_cfg {
-                        if on_conflict == ConflictPolicy::Rename {
-                            return Err(AppError::bad_request(
-                                "on_conflict=rename is not supported on external mounts",
-                            )
+                        if on_conflict != ConflictPolicy::Fail {
+                            return Err(AppError::bad_request(format!(
+                                "on_conflict={} is not supported on external mounts",
+                                on_conflict.as_str()
+                            ))
                             .into_response());
                         }
                         use futures::StreamExt;
@@ -577,10 +579,27 @@ impl FileHandler {
             expected_hash = Some(trimmed.to_string());
         }
 
+        // What to do when `expected_hash` no longer holds: 412 unless the
+        // client asks for a conflicted copy (header, or the multipart
+        // field `on_stale` before `file`).
+        let mut on_stale = match upload_ingest::on_stale_from_headers(&headers) {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
+
         let mut source_modified_at: Option<i64> = None;
 
         while let Some(field) = multipart.next_field().await.unwrap_or(None) {
             let name = field.name().unwrap_or("").to_string();
+
+            if name == "on_stale" {
+                let raw = field.text().await.unwrap_or_default();
+                on_stale = match raw.parse() {
+                    Ok(p) => p,
+                    Err(e) => return AppError::bad_request(e).into_response(),
+                };
+                continue;
+            }
 
             if name == "expected_hash" {
                 let raw = field.text().await.unwrap_or_default();
@@ -652,8 +671,11 @@ impl FileHandler {
                     Err(err) => return Self::domain_error_response(err),
                 };
 
-                // Fast-fail CAS before transferring/ingesting bytes.
-                if let Some(ref exp) = expected_hash
+                // Fast-fail CAS before transferring/ingesting bytes. Not
+                // when a conflicted copy was asked for: then the bytes
+                // are wanted even though the file has moved on.
+                if on_stale == StalePolicy::Fail
+                    && let Some(ref exp) = expected_hash
                     && !exp.eq_ignore_ascii_case(&existing.content_hash)
                 {
                     return Self::domain_error_response(DomainError::precondition_failed(
@@ -717,16 +739,18 @@ impl FileHandler {
                 match state
                     .applications
                     .file_upload_service
-                    .update_file_content_by_id_with_perms(
+                    .update_file_content_resolving_with_perms(
                         auth_user.id,
                         &file_id,
                         ingested.stored(),
                         source_modified_at,
                         expected_hash.as_deref(),
+                        on_stale,
+                        &auth_user.username,
                     )
                     .await
                 {
-                    Ok(mut file) => {
+                    Ok((mut file, kind)) => {
                         crate::interfaces::api::handlers::caller_flags::enrich_file_flags(
                             &state,
                             &mut file,
@@ -739,7 +763,19 @@ impl FileHandler {
                             file.size,
                             file.id
                         );
-                        return Self::json_response_with_status(StatusCode::OK, &file);
+                        // A conflicted copy is a NEW file (201); the file
+                        // the request addressed is untouched.
+                        let status = if kind == SaveKind::ConflictedCopy {
+                            StatusCode::CREATED
+                        } else {
+                            StatusCode::OK
+                        };
+                        let mut resp = Self::json_response_with_status(status, &file);
+                        resp.headers_mut().insert(
+                            upload_ingest::SAVE_KIND_HEADER,
+                            axum::http::HeaderValue::from_static(kind.as_str()),
+                        );
+                        return resp;
                     }
                     Err(err) => return Self::domain_error_response(err),
                 }
@@ -2084,7 +2120,7 @@ pub async fn list_files_query(
 #[utoipa::path(
     post,
     path = "/api/files/upload",
-    request_body(content_type = "multipart/form-data", description = "File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename)"),
+    request_body(content_type = "multipart/form-data", description = "File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename | replace; replace stores the upload as new content of the file holding the name and needs update permission on it)"),
     responses(
         (status = 201, description = "File uploaded", body = FileDto),
         (status = 400, description = "Invalid request", body = crate::interfaces::errors::ApiErrorBody),
@@ -2105,9 +2141,10 @@ pub async fn upload_file_with_thumbnails(
     put,
     path = "/api/files/{id}/content",
     params(("id" = String, Path, description = "Existing file ID to overwrite")),
-    request_body(content_type = "multipart/form-data", description = "Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match)"),
+    request_body(content_type = "multipart/form-data", description = "Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match) and optional on_stale (fail | conflicted_copy, also accepted as the X-OxiCloud-On-Stale header; conflicted_copy keeps a stale update next to the file and answers 201)"),
     responses(
         (status = 200, description = "File content replaced (preserves file ID, shares, and favorites)", body = FileDto),
+        (status = 201, description = "on_stale=conflicted_copy and the file had changed: the upload was stored next to it as a conflicted copy (the body is that new file; the addressed file is untouched)", body = FileDto),
         (status = 400, description = "Invalid request or malformed hash/mtime", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "File not found or caller lacks Update permission", body = crate::interfaces::errors::ApiErrorBody),
         (status = 412, description = "Concurrent modification: expected_hash / If-Match no longer matches", body = crate::interfaces::errors::ApiErrorBody),

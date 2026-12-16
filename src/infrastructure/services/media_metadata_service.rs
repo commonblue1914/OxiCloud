@@ -27,17 +27,26 @@
 //! - **Videos** — container creation time (`mov`/`mp4`/`mkv`) via `nom-exif`,
 //!   which seeks the metadata atoms (never loads the whole file) and is
 //!   timezone-aware. No EXIF exists for video.
+//!
+//! **No copy of the file is made.** Videos and documents are parsed through
+//! [`BlobSeekReader`], which fetches only the ranges the parser asks for
+//! (the `moov` atom of a 12 GiB video, wherever it sits, is a few blocks),
+//! holds at most 4 MiB and writes nothing to the temp directory. Images are
+//! read into memory, as they always were, up to [`MAX_IMAGE_BUFFER_BYTES`];
+//! a larger "image" gets the seeking parser only. Before this, every blob
+//! was first written out whole to `OXICLOUD_TEMP_DIR`.
 
 use chrono::{DateTime, FixedOffset, Utc};
 use sqlx::PgPool;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek};
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::common::errors::DomainError;
 use crate::infrastructure::repositories::pg::file_metadata_repository::FileMetadataRepository;
 use crate::infrastructure::services::blob_handler::BlobHandler;
+use crate::infrastructure::services::blob_seek_reader::BlobSeekReader;
 use crate::infrastructure::services::document_date_extractor;
 use crate::infrastructure::services::document_format;
 use crate::infrastructure::services::exif_service::{ExifMetadata, ExifService};
@@ -48,18 +57,28 @@ pub struct MediaMetadataService {
     /// hides both the chunk-manifest concatenation and the underlying
     /// `BlobStorageBackend` wrapper stack.
     dedup: Arc<BlobHandler>,
-    /// Tier-1 scratch directory for `stream_blob_to_tempfile`. Pulled
-    /// from `AppConfig::temp_dir` (env `OXICLOUD_TEMP_DIR`) at DI time.
-    temp_dir: PathBuf,
+}
+
+/// Largest image read whole into memory for the EXIF pass.
+///
+/// kamadak-exif wants the full buffer. Real photos, RAW files included, are
+/// far below this; the bound exists so that something huge carrying an
+/// `image/*` type cannot be pulled into RAM. Above it only the seeking
+/// parser runs: capture date and GPS are still found, the camera,
+/// orientation and dimension columns stay empty.
+pub const MAX_IMAGE_BUFFER_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What the blocking extractor is handed.
+enum MediaSourceInput {
+    /// The whole content, for an image within [`MAX_IMAGE_BUFFER_BYTES`].
+    Buffered(bytes::Bytes),
+    /// Ranged reads against the blob store, for everything else.
+    Ranged(BlobSeekReader),
 }
 
 impl MediaMetadataService {
-    pub fn new(pool: Arc<PgPool>, dedup: Arc<BlobHandler>, temp_dir: PathBuf) -> Self {
-        Self {
-            pool,
-            dedup,
-            temp_dir,
-        }
+    pub fn new(pool: Arc<PgPool>, dedup: Arc<BlobHandler>) -> Self {
+        Self { pool, dedup }
     }
 
     pub fn is_image_file(mime_type: &str) -> bool {
@@ -93,7 +112,6 @@ impl MediaMetadataService {
         Arc::new(Self {
             pool: self.pool.clone(),
             dedup: self.dedup.clone(),
-            temp_dir: self.temp_dir.clone(),
         })
     }
 
@@ -103,66 +121,59 @@ impl MediaMetadataService {
     /// be called inside `spawn_blocking`. Returns `None` when there is nothing
     /// worth persisting (no EXIF and no capture date) — the caller then skips
     /// the upsert and the file legitimately falls back to its upload date.
-    fn extract_blocking(path: &Path, mime_type: &str) -> Option<ExifMetadata> {
-        if !path.exists() {
-            warn!("Media file does not exist: {:?}", path);
-            return None;
-        }
-
-        if Self::is_image_file(mime_type) {
-            // ONE disk read: kamadak needs the full buffer anyway, and
-            // nom-exif 3.6+ parses from in-RAM bytes zero-copy
-            // (`MediaSource::from_memory` over the same allocation). This
-            // path used to re-open the file 1-2 more times — nom-exif's
-            // `read_exif(path)` plus a `read_track(path)` fallback for
-            // date-less images (2-3 opens per image, benches/ROUND12.md §M4:
-            // 1.44x warm geomean, 2-3x cold-cache).
-            let buf = std::fs::read(path).ok()?;
-            // Rich EXIF (GPS / camera / orientation / dimensions + naive date)
-            // from the proven kamadak extractor.
-            let kamadak = ExifService::extract(&buf);
-            // nom-exif complements kamadak: a timezone-correct capture date and,
-            // crucially, the date + GPS for files kamadak rejects outright
-            // ("Unexpected next IFD"), where `kamadak` is None and the GPS would
-            // otherwise be lost. See `merge_image_metadata`.
-            let bytes = bytes::Bytes::from(buf);
-            merge_image_metadata(kamadak, read_nom_exif_from_bytes(&bytes))
-        } else if Self::is_video_file(mime_type) {
-            // Videos carry no EXIF — pull the container creation time only.
-            // Single open + header sniff; the old shape opened twice (a
-            // doomed `read_exif` sniff, then `read_track`).
-            read_nom_exif_video(path)
-                .captured_at
-                .map(|dt| ExifMetadata {
-                    captured_at: Some(dt),
-                    ..Default::default()
-                })
-        } else {
-            // A document: the creation date it claims about itself, and
-            // nothing else. Same shape as the video branch — one date, every
-            // media-shaped column left NULL.
-            //
-            // Reads a bounded window rather than the file: one zip entry, or
-            // the PDF trailer. The `size <= MAX_DERIVE_BYTES` guard that
-            // `content_rescan` applies before re-deriving is about the EXIF
-            // path's whole-file read, and does not have to hold here.
-            document_date_extractor::extract(path, mime_type).map(|dt| ExifMetadata {
-                captured_at: Some(dt),
-                ..Default::default()
-            })
+    fn extract_blocking(source: MediaSourceInput, mime_type: &str) -> Option<ExifMetadata> {
+        match source {
+            MediaSourceInput::Buffered(bytes) => {
+                // ONE read: kamadak needs the full buffer anyway, and
+                // nom-exif 3.6+ parses from in-RAM bytes zero-copy
+                // (`MediaSource::from_memory` over the same allocation).
+                //
+                // Rich EXIF (GPS / camera / orientation / dimensions + naive
+                // date) from the proven kamadak extractor.
+                let kamadak = ExifService::extract(&bytes);
+                // nom-exif complements kamadak: a timezone-correct capture date and,
+                // crucially, the date + GPS for files kamadak rejects outright
+                // ("Unexpected next IFD"), where `kamadak` is None and the GPS would
+                // otherwise be lost. See `merge_image_metadata`.
+                merge_image_metadata(kamadak, read_nom_exif_from_bytes(&bytes))
+            }
+            MediaSourceInput::Ranged(reader) => {
+                if Self::is_image_file(mime_type) {
+                    // An image too large to buffer: the seeking parser only.
+                    merge_image_metadata(None, read_nom_exif_seekable(reader))
+                } else if Self::is_video_file(mime_type) {
+                    // Videos carry no EXIF — pull the container creation
+                    // time only.
+                    video_capture_date(reader).map(|dt| ExifMetadata {
+                        captured_at: Some(dt),
+                        ..Default::default()
+                    })
+                } else {
+                    // A document: the creation date it claims about itself,
+                    // and nothing else. Same shape as the video branch — one
+                    // date, every media-shaped column left NULL.
+                    //
+                    // Reads a bounded window rather than the file: one zip
+                    // entry, or the PDF trailer.
+                    let len = reader.len();
+                    document_date_extractor::extract_from(reader, len, mime_type).map(|dt| {
+                        ExifMetadata {
+                            captured_at: Some(dt),
+                            ..Default::default()
+                        }
+                    })
+                }
+            }
         }
     }
 
     /// Extract metadata for one file and persist it (no-op when nothing useful
     /// could be extracted).
     ///
-    /// Streams the blob (CDC-aware — chunks concatenated on the fly for
-    /// chunked files; wrapper stack handles encryption + retry + cache)
-    /// to a tempfile in the configured tier-1 temp dir, then hands its
-    /// `.path()` to the sync extractors (kamadak-exif via
-    /// `std::fs::read(path)` for images, `nom-exif` video track reader
-    /// for videos — both are path-based). Peak process-heap = one chunk
-    /// (~1 MiB) regardless of media size.
+    /// Nothing is copied to the temp directory: see the module docs. Reads
+    /// go through `BlobHandler` (CDC-aware, and the wrapper stack handles
+    /// encryption + retry + cache).
+    ///
     /// Parse capture facts out of one blob and store them against its
     /// content hash.
     ///
@@ -174,21 +185,15 @@ impl MediaMetadataService {
         source_hash: &str,
         mime_type: &str,
     ) -> Result<(), DomainError> {
-        let blob_hash = source_hash;
-        // File-extension hint for the tempfile suffix — helps
-        // `nom-exif`'s content sniffer land the right parser branch.
-        let suffix = if Self::is_video_file(mime_type) {
-            ".mp4"
+        let source = if Self::is_image_file(mime_type)
+            && self.dedup.blob_size(source_hash).await? <= MAX_IMAGE_BUFFER_BYTES
+        {
+            MediaSourceInput::Buffered(self.dedup.read_blob_bytes(source_hash).await?)
         } else {
-            ".jpg"
+            MediaSourceInput::Ranged(BlobSeekReader::open(self.dedup.clone(), source_hash).await?)
         };
-        let named = self
-            .dedup
-            .stream_blob_to_tempfile(blob_hash, &self.temp_dir, suffix)
-            .await?;
-        let path = named.path().to_path_buf();
         let mime = mime_type.to_string();
-        let meta = tokio::task::spawn_blocking(move || Self::extract_blocking(&path, &mime))
+        let meta = tokio::task::spawn_blocking(move || Self::extract_blocking(source, &mime))
             .await
             .map_err(|e| {
                 DomainError::internal_error(
@@ -196,9 +201,6 @@ impl MediaMetadataService {
                     format!("spawn_blocking join error: {e}"),
                 )
             })?;
-        // Keep the tempfile alive until after extraction — the
-        // spawn_blocking closure only borrowed the raw path.
-        drop(named);
 
         let Some(meta) = meta else {
             return Ok(());
@@ -345,19 +347,22 @@ fn read_nom_exif_from_bytes(bytes: &bytes::Bytes) -> NomExif {
     out
 }
 
-/// Video arm: ONE open, dispatched on the sniffed container kind. Matches
+/// Seeking arm: ONE source, dispatched on the sniffed container kind. Matches
 /// the old `read_exif(path)`-then-`read_track(path)` observable behaviour
 /// exactly — a Track container never parsed as EXIF (the old first open was
 /// pure waste) and an Image container never parsed as a track, so the
 /// two-open sequence always reduced to a single effective parse.
-fn read_nom_exif_video(path: &Path) -> NomExif {
+///
+/// Generic over the source so the same code reads a blob through
+/// `BlobSeekReader` in production and a file or a synthetic source in
+/// tests. `nom-exif` skips what it does not need with `seek`, so a `moov`
+/// atom behind gigabytes of `mdat` costs the atom, not the gigabytes —
+/// pinned by `a_huge_video_is_probed_by_reading_a_few_kilobytes`.
+fn read_nom_exif_seekable<R: Read + Seek>(reader: R) -> NomExif {
     use nom_exif::{MediaKind, MediaParser, MediaSource, TrackInfoTag};
 
     let mut out = NomExif::default();
-    let Ok(file) = std::fs::File::open(path) else {
-        return out;
-    };
-    let Ok(ms) = MediaSource::seekable(file) else {
+    let Ok(ms) = MediaSource::seekable(reader) else {
         return out;
     };
     let mut parser = MediaParser::new();
@@ -379,6 +384,14 @@ fn read_nom_exif_video(path: &Path) -> NomExif {
         }
     }
     out
+}
+
+/// The container creation time of a video read from `reader`.
+///
+/// The video arm of the extractor on its own, for callers and tests that
+/// hold a source rather than a blob hash.
+pub(crate) fn video_capture_date<R: Read + Seek>(reader: R) -> Option<DateTime<Utc>> {
+    read_nom_exif_seekable(reader).captured_at
 }
 
 /// Combine kamadak's rich EXIF with nom-exif's date + GPS.
@@ -492,13 +505,210 @@ impl FileLifecycleHook for MediaMetadataService {
     }
 }
 
+/// The atoms of a minimal MP4, for tests that need a video without shipping
+/// one: here, and in the blob-store tests that read one back in ranges.
+#[cfg(any(test, feature = "integration_tests"))]
+#[allow(dead_code)]
+pub(crate) mod synthetic_video {
+    /// Seconds between the MP4 epoch (1904-01-01) and the Unix epoch.
+    pub const MP4_EPOCH_OFFSET: i64 = 2_082_844_800;
+    /// 2021-06-15T12:30:00Z, the creation time written into the synthetic
+    /// videos below.
+    pub const VIDEO_CREATED_UNIX: i64 = 1_623_760_200;
+
+    pub fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    pub fn ftyp() -> Vec<u8> {
+        let mut body = b"isom".to_vec();
+        body.extend_from_slice(&0x200u32.to_be_bytes());
+        body.extend_from_slice(b"isommp42");
+        mp4_box(b"ftyp", &body)
+    }
+
+    /// A `moov` atom holding one `mvhd` (version 0) with a creation time.
+    pub fn moov(created_unix: i64) -> Vec<u8> {
+        let mp4_time = (created_unix + MP4_EPOCH_OFFSET) as u32;
+        let mut mvhd = vec![0u8; 4]; // version 0, flags
+        mvhd.extend_from_slice(&mp4_time.to_be_bytes()); // creation
+        mvhd.extend_from_slice(&mp4_time.to_be_bytes()); // modification
+        mvhd.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+        mvhd.extend_from_slice(&60_000u32.to_be_bytes()); // duration
+        mvhd.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
+        mvhd.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
+        mvhd.extend_from_slice(&[0u8; 10]); // reserved
+        for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            mvhd.extend_from_slice(&v.to_be_bytes()); // matrix
+        }
+        mvhd.extend_from_slice(&[0u8; 24]); // pre-defined
+        mvhd.extend_from_slice(&2u32.to_be_bytes()); // next track id
+        mp4_box(b"moov", &mp4_box(b"mvhd", &mvhd))
+    }
+
+    /// Header of an `mdat` atom with a 64-bit size, as a file over 4 GiB
+    /// must use.
+    pub fn mdat_header(payload: u64) -> Vec<u8> {
+        let mut out = 1u32.to_be_bytes().to_vec();
+        out.extend_from_slice(b"mdat");
+        out.extend_from_slice(&(payload + 16).to_be_bytes());
+        out
+    }
+
+    /// A whole video as bytes: `ftyp`, then `mdat` around `payload`, with the
+    /// `moov` index before the data or (as cameras write it) after.
+    pub fn file(payload: &[u8], moov_first: bool) -> Vec<u8> {
+        let mut out = ftyp();
+        if moov_first {
+            out.extend(moov(VIDEO_CREATED_UNIX));
+        }
+        out.extend(mdat_header(payload.len() as u64));
+        out.extend_from_slice(payload);
+        if !moov_first {
+            out.extend(moov(VIDEO_CREATED_UNIX));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::synthetic_video::{VIDEO_CREATED_UNIX, ftyp, mdat_header, moov};
     use super::*;
     use chrono::TimeZone;
 
     fn dt(year: i32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(year, 1, 1, 0, 0, 0).unwrap()
+    }
+
+    /// A fixture as the extractor receives a normal image: whole, in memory.
+    fn buffered(path: &str) -> MediaSourceInput {
+        MediaSourceInput::Buffered(bytes::Bytes::from(
+            std::fs::read(path).expect("read fixture"),
+        ))
+    }
+
+    /// A video that exists only as its atoms: `head`, then `zeros` bytes
+    /// that are never stored anywhere, then `tail`. Counts what is read, so
+    /// a test can tell a parser that seeks from one that reads through.
+    pub(crate) struct SparseVideo {
+        head: Vec<u8>,
+        zeros: u64,
+        tail: Vec<u8>,
+        pos: u64,
+        pub(crate) read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl SparseVideo {
+        fn len(&self) -> u64 {
+            self.head.len() as u64 + self.zeros + self.tail.len() as u64
+        }
+    }
+
+    impl Read for SparseVideo {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let head = self.head.len() as u64;
+            let tail_at = head + self.zeros;
+            let mut n = 0usize;
+            while n < buf.len() && self.pos < self.len() {
+                buf[n] = if self.pos < head {
+                    self.head[self.pos as usize]
+                } else if self.pos < tail_at {
+                    0
+                } else {
+                    self.tail[(self.pos - tail_at) as usize]
+                };
+                n += 1;
+                self.pos += 1;
+            }
+            self.read
+                .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Seek for SparseVideo {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            use std::io::SeekFrom;
+            let target = match to {
+                SeekFrom::Start(n) => Some(n),
+                SeekFrom::End(d) => self.len().checked_add_signed(d),
+                SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            };
+            self.pos = target.ok_or(std::io::ErrorKind::InvalidInput)?;
+            Ok(self.pos)
+        }
+    }
+
+    /// `moov_first` false is the shape a phone or a camera writes: the
+    /// index is appended once recording stops, so it sits at the END.
+    fn sparse_video(payload: u64, moov_first: bool) -> SparseVideo {
+        let mut head = ftyp();
+        let mut tail = Vec::new();
+        if moov_first {
+            head.extend(moov(VIDEO_CREATED_UNIX));
+        } else {
+            tail = moov(VIDEO_CREATED_UNIX);
+        }
+        head.extend(mdat_header(payload));
+        SparseVideo {
+            head,
+            zeros: payload,
+            tail,
+            pos: 0,
+            read: Default::default(),
+        }
+    }
+
+    /// Most a probe of one video may read, whatever the video's size.
+    const PROBE_READ_BOUND: u64 = 64 * 1024;
+
+    /// A 12 GiB video costs a few kilobytes to date, with the index at the
+    /// end (what cameras write) and at the start (what "fast start"
+    /// re-muxing produces).
+    ///
+    /// Pins the property the upload path depends on. The metadata step used
+    /// to copy the whole blob to `OXICLOUD_TEMP_DIR` before parsing it: 12
+    /// GiB written to what is a RAM disk on many systems, to read one atom.
+    /// It now hands the parser a seekable source over the blob store, which
+    /// is only as cheap as the parser's own reading: if `nom-exif` (or a
+    /// change to how we call it, e.g. `MediaSource::unseekable`) started
+    /// reading through `mdat`, this fails on the byte count long before
+    /// anyone uploads a real video.
+    #[test]
+    fn a_huge_video_is_probed_by_reading_a_few_kilobytes() {
+        const TWELVE_GIB: u64 = 12 * 1024 * 1024 * 1024;
+        for moov_first in [false, true] {
+            let video = sparse_video(TWELVE_GIB, moov_first);
+            let read = video.read.clone();
+            assert_eq!(
+                video_capture_date(video).map(|d| d.timestamp()),
+                Some(VIDEO_CREATED_UNIX),
+                "creation time not found (moov_first={moov_first})",
+            );
+            let read = read.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(
+                read <= PROBE_READ_BOUND,
+                "probing a 12 GiB video read {read} bytes (moov_first={moov_first})",
+            );
+        }
+    }
+
+    /// The same two shapes at a size a phone clip has, as real bytes: the
+    /// small-file answer must be what it always was.
+    #[test]
+    fn a_small_video_gives_the_same_date_with_moov_at_either_end() {
+        for moov_first in [false, true] {
+            let bytes = synthetic_video::file(&vec![0u8; 300 * 1024], moov_first);
+            assert_eq!(
+                video_capture_date(std::io::Cursor::new(bytes)).map(|d| d.timestamp()),
+                Some(VIDEO_CREATED_UNIX),
+                "moov_first={moov_first}",
+            );
+        }
     }
 
     /// The whole extraction path, against a real EXIF-bearing JPEG.
@@ -523,9 +733,11 @@ mod tests {
     /// accident.
     #[test]
     fn extracts_every_exif_fact_from_a_real_jpeg() {
-        let path = Path::new("tests/fixtures/exif-sample.jpg");
-        let meta = MediaMetadataService::extract_blocking(path, "image/jpeg")
-            .expect("the fixture carries EXIF, so extraction must yield metadata");
+        let meta = MediaMetadataService::extract_blocking(
+            buffered("tests/fixtures/exif-sample.jpg"),
+            "image/jpeg",
+        )
+        .expect("the fixture carries EXIF, so extraction must yield metadata");
 
         assert_eq!(
             meta.captured_at,
@@ -556,8 +768,13 @@ mod tests {
     /// the work was already done.
     #[test]
     fn a_jpeg_without_exif_yields_nothing_to_store() {
-        let path = Path::new("tests/fixtures/dedup-test.jpg");
-        assert!(MediaMetadataService::extract_blocking(path, "image/jpeg").is_none());
+        assert!(
+            MediaMetadataService::extract_blocking(
+                buffered("tests/fixtures/dedup-test.jpg"),
+                "image/jpeg"
+            )
+            .is_none()
+        );
     }
 
     #[test]

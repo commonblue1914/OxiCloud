@@ -1,12 +1,13 @@
 use id3::{Tag, TagLike};
 use sqlx::PgPool;
-use std::path::{Path, PathBuf};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::common::errors::DomainError;
 use crate::infrastructure::services::blob_handler::BlobHandler;
+use crate::infrastructure::services::blob_seek_reader::BlobSeekReader;
 
 pub struct AudioMetadataService {
     pool: Arc<PgPool>,
@@ -14,18 +15,11 @@ pub struct AudioMetadataService {
     /// hides both the chunk-manifest concatenation and the underlying
     /// `BlobStorageBackend` wrapper stack.
     dedup: Arc<BlobHandler>,
-    /// Tier-1 scratch directory for `stream_blob_to_tempfile`. Pulled
-    /// from `AppConfig::temp_dir` (env `OXICLOUD_TEMP_DIR`) at DI time.
-    temp_dir: PathBuf,
 }
 
 impl AudioMetadataService {
-    pub fn new(pool: Arc<PgPool>, dedup: Arc<BlobHandler>, temp_dir: PathBuf) -> Self {
-        Self {
-            pool,
-            dedup,
-            temp_dir,
-        }
+    pub fn new(pool: Arc<PgPool>, dedup: Arc<BlobHandler>) -> Self {
+        Self { pool, dedup }
     }
 
     pub fn is_audio_file(mime_type: &str) -> bool {
@@ -59,27 +53,31 @@ impl AudioMetadataService {
         });
     }
 
-    /// Extract ID3 tag and MP3 duration from a file.
+    /// Extract ID3 tag and MP3 duration from a seekable source.
+    ///
+    /// The tag is read at its own offset; the duration pass then walks the
+    /// frames from the start, which reads the source through once (block by
+    /// block for a blob: memory stays bounded and nothing is written to the
+    /// temp directory).
     ///
     /// All I/O is synchronous (id3 + mp3_duration crates), so this MUST
     /// only be called inside `spawn_blocking`.
-    fn extract_metadata_blocking(file_path: &Path) -> Option<AudioMetadataFields> {
-        if !file_path.exists() {
-            warn!("File does not exist: {:?}", file_path);
-            return None;
-        }
-
-        let tag = match Tag::read_from_path(file_path) {
+    fn extract_metadata_blocking<R: Read + Seek>(mut source: R) -> Option<AudioMetadataFields> {
+        let tag = match Tag::read_from2(&mut source) {
             Ok(t) => t,
             Err(e) => {
-                warn!("Failed to read ID3 tag from {:?}: {}", file_path, e);
+                warn!("Failed to read ID3 tag: {}", e);
                 return None;
             }
         };
 
-        let duration_secs = match mp3_duration::from_path(file_path) {
-            Ok(dur) => dur.as_secs_f64().round() as i32,
-            Err(_) => tag.duration().unwrap_or(0) as i32,
+        let duration = source
+            .seek(SeekFrom::Start(0))
+            .ok()
+            .and_then(|_| mp3_duration::from_read(&mut BufReader::new(&mut source)).ok());
+        let duration_secs = match duration {
+            Some(dur) => dur.as_secs_f64().round() as i32,
+            None => tag.duration().unwrap_or(0) as i32,
         };
 
         let album_artist =
@@ -118,22 +116,13 @@ impl AudioMetadataService {
             "AudioMetadataService: extracting source_hash={}",
             source_hash,
         );
-        let blob_hash = source_hash;
-
-        // Stream the blob (CDC-aware — chunks concatenated on the fly for
-        // chunked files; wrapper stack handles encryption + retry + cache)
-        // to a tempfile in the configured tier-1 temp dir, then hand its
-        // `.path()` to the id3 + mp3_duration crates which only expose
-        // `from_path` APIs. Peak process-heap = one chunk (~1 MiB)
-        // regardless of MP3 size. Guard drops → tempfile auto-removed.
-        let named = self
-            .dedup
-            .stream_blob_to_tempfile(blob_hash, &self.temp_dir, ".mp3")
-            .await?;
-        let path = named.path().to_path_buf();
+        // Ranged reads against the blob store (CDC-aware; the wrapper stack
+        // handles encryption + retry + cache): no copy in the temp
+        // directory, at most 4 MiB held whatever the size of the file.
+        let reader = BlobSeekReader::open(self.dedup.clone(), source_hash).await?;
 
         // ── Sync I/O on the blocking thread pool (never stalls Tokio workers) ──
-        let metadata = tokio::task::spawn_blocking(move || Self::extract_metadata_blocking(&path))
+        let metadata = tokio::task::spawn_blocking(move || Self::extract_metadata_blocking(reader))
             .await
             .map_err(|e| {
                 DomainError::internal_error(
@@ -141,10 +130,6 @@ impl AudioMetadataService {
                     format!("spawn_blocking join error: {e}"),
                 )
             })?;
-        // Explicitly hold `named` alive until after the extraction — the
-        // `spawn_blocking` closure only borrows the raw `path`, so the
-        // guard must not drop while the extractor is running.
-        drop(named);
 
         let Some(m) = metadata else {
             return Ok(());
@@ -264,7 +249,6 @@ impl FileLifecycleHook for AudioMetadataService {
         let service = Arc::new(Self {
             pool: self.pool.clone(),
             dedup: self.dedup.clone(),
-            temp_dir: self.temp_dir.clone(),
         });
         Self::spawn_extraction_background(service, blob_hash.to_string());
     }
@@ -302,7 +286,6 @@ impl FileLifecycleHook for AudioMetadataService {
         let service = Arc::new(Self {
             pool: self.pool.clone(),
             dedup: self.dedup.clone(),
-            temp_dir: self.temp_dir.clone(),
         });
         // `blob_hash` here is the NEW content. Keying the delete on it
         // rather than on the file means other files still pointing at the
@@ -344,8 +327,8 @@ mod tests {
     /// documents every value it carries.
     #[test]
     fn reads_every_id3_field_from_a_real_mp3() {
-        let path = Path::new("tests/fixtures/id3-sample.mp3");
-        let m = AudioMetadataService::extract_metadata_blocking(path)
+        let file = std::fs::File::open("tests/fixtures/id3-sample.mp3").expect("fixture");
+        let m = AudioMetadataService::extract_metadata_blocking(file)
             .expect("the fixture is tagged, so extraction must yield fields");
 
         assert_eq!(m.title.as_deref(), Some("Sniff Test"));
@@ -372,7 +355,7 @@ mod tests {
     /// re-derive would see work already done.
     #[test]
     fn an_untagged_file_yields_nothing_to_store() {
-        let path = Path::new("tests/fixtures/hello.txt");
-        assert!(AudioMetadataService::extract_metadata_blocking(path).is_none());
+        let file = std::fs::File::open("tests/fixtures/hello.txt").expect("fixture");
+        assert!(AudioMetadataService::extract_metadata_blocking(file).is_none());
     }
 }

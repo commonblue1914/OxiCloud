@@ -392,6 +392,18 @@ mod tests {
             ));
             // The SPA's landing page for a link.
             assert!(multi_tenant_route_allowed(&Method::GET, "/s/token", t));
+            // A tenant's administrators see and clear their own
+            // tenant's unfinished resumable uploads.
+            assert!(multi_tenant_route_allowed(
+                &Method::GET,
+                "/api/admin/tenant/uploads",
+                t
+            ));
+            assert!(multi_tenant_route_allowed(
+                &Method::DELETE,
+                "/api/admin/tenant/uploads/1",
+                t
+            ));
             // A tenant's administrators set their own link policy.
             assert!(multi_tenant_route_allowed(
                 &Method::PUT,

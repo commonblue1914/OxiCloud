@@ -4664,6 +4664,209 @@
         }
       }
     },
+    "/api/admin/tenant/uploads": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "list_unfinished_uploads",
+        "parameters": [
+          {
+            "name": "expired",
+            "in": "query",
+            "description": "`true`: only expired uploads. `false`: only live ones. Absent: both.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Upload id to continue after (from `next_after`).",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Page size, 1 to 1000 (default 200).",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unfinished resumable uploads of this tenant, every user's, in id order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnfinishedUploadListDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      },
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "clear_expired_uploads",
+        "parameters": [
+          {
+            "name": "expired",
+            "in": "query",
+            "description": "Must be `true`: only expired uploads can be removed in bulk.",
+            "required": false,
+            "schema": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every expired upload of this tenant was removed (or counted as failed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExpiredUploadsClearedDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`expired=true` is required",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
+    "/api/admin/tenant/uploads/{id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "remove_unfinished_upload",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Upload id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The upload and its bytes are removed"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "404": {
+            "description": "No unfinished upload with this id in this tenant",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "423": {
+            "description": "The upload is being completed right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
     "/api/admin/transfer-ownership": {
       "post": {
         "tags": [
@@ -11519,7 +11722,7 @@
         ],
         "operationId": "upload_file_with_thumbnails",
         "requestBody": {
-          "description": "File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename)",
+          "description": "File data + folder_id (required: it determines the file's owner and drive), optional source_modified_at (epoch ms) and on_conflict (fail | rename | replace; replace stores the upload as new content of the file holding the name and needs update permission on it)",
           "content": {
             "multipart/form-data": {}
           }
@@ -11728,7 +11931,7 @@
           }
         ],
         "requestBody": {
-          "description": "Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match)",
+          "description": "Replacement file stream + optional source_modified_at (epoch ms) and optional expected_hash (64 hex BLAKE3 CAS guard, also accepted via If-Match) and optional on_stale (fail | conflicted_copy, also accepted as the X-OxiCloud-On-Stale header; conflicted_copy keeps a stale update next to the file and answers 201)",
           "content": {
             "multipart/form-data": {}
           }
@@ -11736,6 +11939,16 @@
         "responses": {
           "200": {
             "description": "File content replaced (preserves file ID, shares, and favorites)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FileDto"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "on_stale=conflicted_copy and the file had changed: the upload was stored next to it as a conflicted copy (the body is that new file; the addressed file is untouched)",
             "content": {
               "application/json": {
                 "schema": {
@@ -18422,6 +18635,389 @@
         }
       }
     },
+    "/api/uploads/tus": {
+      "post": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Create a resumable upload.",
+        "description": "tus 1.0.0 creation (and creation-with-upload when the request has `Content-Type: application/offset+octet-stream` and a body). Headers: `Tus-Resumable: 1.0.0`, `Upload-Length`, `Upload-Metadata` with `filename` and `folder_id` (new file) or `file_id` (new version of a file), optional `filetype`, `source_modified_at` (epoch ms) or `mtime` (Unix seconds), `checksum` (`<algorithm> <hex>` of the whole file, verified at completion), `on_conflict` (`replace`, the default: a taken name gets a new version | `rename` | `fail`), `base_hash` and `on_stale` (`fail`|`conflicted_copy`). Answers 201 with `Location`, `Upload-Offset` and `Upload-Expires` (fixed at creation). A request that completes the upload also answers `ETag` and `OC-FileId`.",
+        "operationId": "tus_create",
+        "requestBody": {
+          "description": "Optional first bytes of the upload",
+          "content": {
+            "application/offset+octet-stream": {}
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Upload created; its URL is in `Location`"
+          },
+          "400": {
+            "description": "Missing or malformed headers",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Target folder or file not found or not writable by the caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The name is taken and on_conflict is `fail`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Unsupported `Tus-Resumable`, or the file changed since `base_hash`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "`Upload-Length` above `Tus-Max-Size` (only when the operator set a cap)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "460": {
+            "description": "`Upload-Checksum` does not match the body, or the completed content does not match the `checksum` in `Upload-Metadata`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "Quota, or the budget for unfinished uploads, exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:rw"
+          ]
+        }
+      },
+      "options": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "What this server's tus endpoint supports.",
+        "description": "tus 1.0.0 discovery. Answers with `Tus-Version`, `Tus-Extension` (`creation,creation-with-upload,expiration,termination,checksum`), `Tus-Checksum-Algorithm` and, only when the operator set a cap, `Tus-Max-Size`. See docs/architecture/resumable-uploads.md.",
+        "operationId": "tus_options",
+        "responses": {
+          "204": {
+            "description": "Capabilities, in headers"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:ro"
+          ]
+        }
+      }
+    },
+    "/api/uploads/tus/{id}": {
+      "delete": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Cancel a resumable upload and free its bytes.",
+        "description": "tus 1.0.0 termination. Removes the upload and its partial bytes. A completed upload's FILE is not touched: delete that through the files API.",
+        "operationId": "tus_delete",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Upload id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Upload removed"
+          },
+          "404": {
+            "description": "No such upload for this caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Unsupported `Tus-Resumable`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "423": {
+            "description": "The upload is being completed right now",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:rw"
+          ]
+        }
+      },
+      "head": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Where to resume a resumable upload.",
+        "description": "tus 1.0.0 offset query. Answers with `Upload-Offset` (bytes durably stored), `Upload-Length`, `Upload-Metadata` and `Upload-Expires`. Only the creator, in the tenant the upload was created in, gets anything but 404.",
+        "operationId": "tus_head",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Upload id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Offset, in headers"
+          },
+          "404": {
+            "description": "No such upload for this caller"
+          },
+          "410": {
+            "description": "The upload has expired"
+          },
+          "412": {
+            "description": "Unsupported `Tus-Resumable`"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:ro"
+          ]
+        }
+      },
+      "patch": {
+        "tags": [
+          "uploads"
+        ],
+        "summary": "Append bytes to a resumable upload.",
+        "description": "tus 1.0.0 append. `Content-Type: application/offset+octet-stream`, `Upload-Offset` equal to the upload's current offset, optional `Upload-Checksum: <alg> <base64>` (sha1, sha256, md5, blake3). The request that delivers the last byte stores the file and answers with `X-OxiCloud-File-Id`. A completion refused with 409/412/507 keeps the bytes: retry with an empty PATCH, optionally with `X-OxiCloud-On-Conflict` or `X-OxiCloud-On-Stale`.",
+        "operationId": "tus_patch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Upload id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The next bytes of the upload",
+          "content": {
+            "application/offset+octet-stream": {}
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Bytes stored; new offset in `Upload-Offset`"
+          },
+          "400": {
+            "description": "Malformed request, or the body ended early",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such upload for this caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`Upload-Offset` mismatch, or the name is taken at completion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The upload has expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Unsupported `Tus-Resumable`, or the file changed since `base_hash`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "More bytes than the upload has room for",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Wrong `Content-Type`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "423": {
+            "description": "Another request is completing this upload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "460": {
+            "description": "`Upload-Checksum` does not match the body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "Quota exceeded at completion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:rw"
+          ]
+        }
+      }
+    },
     "/api/uploads/{upload_id}": {
       "delete": {
         "tags": [
@@ -20327,7 +20923,8 @@
         "description": "How a create/upload endpoint handles a colliding sibling name in the target\nfolder.\n\nDefault is [`ConflictPolicy::Fail`] (`409 AlreadyExists`, preserving the\nexisting idempotent-upload semantics for identical content).",
         "enum": [
           "fail",
-          "rename"
+          "rename",
+          "replace"
         ]
       },
       "ContactDto": {
@@ -22430,6 +23027,27 @@
           },
           "type": {
             "type": "string"
+          }
+        }
+      },
+      "ExpiredUploadsClearedDto": {
+        "type": "object",
+        "required": [
+          "removed",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Expired uploads whose bytes could not be removed; they are kept\nand the cleanup job reports them.",
+            "minimum": 0
+          },
+          "removed": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Expired uploads removed (bytes and record).",
+            "minimum": 0
           }
         }
       },
@@ -28080,6 +28698,95 @@
           "trashed_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "UnfinishedUploadDto": {
+        "type": "object",
+        "description": "One unfinished resumable upload.",
+        "required": [
+          "id",
+          "user_id",
+          "filename",
+          "length",
+          "offset",
+          "state",
+          "created_at",
+          "expires_at",
+          "expired"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "expired": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "file_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target file, for an upload that is a new version of it."
+          },
+          "filename": {
+            "type": "string"
+          },
+          "folder_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Target folder, for an upload that creates a file."
+          },
+          "id": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Declared total size in bytes.",
+            "minimum": 0
+          },
+          "offset": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes received so far.",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`active` or `completing`."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "The user who created it (the only one who can continue it)."
+          }
+        }
+      },
+      "UnfinishedUploadListDto": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnfinishedUploadDto"
+            }
+          },
+          "next_after": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Pass as `after` to read the next page; absent on the last page."
           }
         }
       },

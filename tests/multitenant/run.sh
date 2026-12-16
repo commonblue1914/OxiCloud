@@ -236,9 +236,88 @@ for needle in   'share.rejected.*tenant_links_disabled'   'share.access_rejected
 done
 # The token is a capability: the log never carries a whole one.
 A_TOKENS=$(db_sql -c "SELECT token FROM storage.shares WHERE tenant_id = '$TENANT_A'")
-for t in $A_TOKENS; do ! grep -q "$t" "$WORK/server.log"; done
+for t in $A_TOKENS; do
+  if grep -q "$t" "$WORK/server.log"; then echo "a share token is in the server log"; exit 1; fi
+done
 echo "   ok: links, limits, provenance and blobs are per tenant; refusals audited"
 
+echo "── 60 resumable uploads (M2 phase D)"
+hurl --test "${VARS[@]}" 60_resumable_uploads.hurl
+TUS_A_HASH=$(printf 'tus-part-one-tus-part-two-' | b3sum --no-names)
+TUS_B_HASH=$(printf 'tus-b-content' | b3sum --no-names)
+# Each upload is a row of the tenant it was created in: A has one
+# completed and one unfinished, B the same, L (refused) none, and no
+# row sits in the platform's own tenant.
+db_sql -c "SELECT string_agg(state || ':' || upload_offset, ',' ORDER BY state)
+             FROM storage.resumable_uploads WHERE tenant_id = '$TENANT_A'" | grep -qx 'active:13,completed:26'
+db_sql -c "SELECT string_agg(state || ':' || upload_offset, ',' ORDER BY state)
+             FROM storage.resumable_uploads WHERE tenant_id = '$TENANT_B'" | grep -qx 'active:13,completed:13'
+db_sql -c "SELECT count(*) FROM storage.resumable_uploads
+            WHERE tenant_id NOT IN ('$TENANT_A', '$TENANT_B')" | grep -qx 0
+# The creator is a user of the same tenant (the composite key makes any
+# other value impossible; this checks the write path set it at all).
+db_sql -c "SELECT count(*) FROM storage.resumable_uploads r JOIN auth.users u ON u.id = r.user_id
+            WHERE r.tenant_id <> u.tenant_id" | grep -qx 0
+# Unfinished bytes sit inside the tenant's own storage root, never in
+# the shared upload directory and never in another tenant's.
+A_UNFINISHED=$(db_sql -c "SELECT id FROM storage.resumable_uploads WHERE tenant_id = '$TENANT_A' AND state = 'active'")
+B_UNFINISHED=$(db_sql -c "SELECT id FROM storage.resumable_uploads WHERE tenant_id = '$TENANT_B' AND state = 'active'")
+test -d "$WORK/storage/.tenants/$TENANT_A/.uploads/tus/$A_UNFINISHED"
+test -d "$WORK/storage/.tenants/$TENANT_B/.uploads/tus/$B_UNFINISHED"
+test ! -e "$WORK/storage/.tenants/$TENANT_B/.uploads/tus/$A_UNFINISHED"
+test ! -e "$WORK/storage/.tenants/$TENANT_A/.uploads/tus/$B_UNFINISHED"
+test ! -e "$WORK/storage/.uploads/tus"
+# A completed upload leaves no bytes behind in the upload directory.
+test "$(ls "$WORK/storage/.tenants/$TENANT_A/.uploads/tus" | wc -l)" = 1
+test "$(ls "$WORK/storage/.tenants/$TENANT_B/.uploads/tus" | wc -l)" = 1
+# The finished files went through the ordinary write path: each blob is
+# in its tenant's namespace only.
+test -f "$WORK/storage/.tenants/$TENANT_A/.blobs/${TUS_A_HASH:0:2}/$TUS_A_HASH.blob"
+test -f "$WORK/storage/.tenants/$TENANT_B/.blobs/${TUS_B_HASH:0:2}/$TUS_B_HASH.blob"
+test ! -e "$WORK/storage/.tenants/$TENANT_B/.blobs/${TUS_A_HASH:0:2}/$TUS_A_HASH.blob"
+test ! -e "$WORK/storage/.tenants/$TENANT_A/.blobs/${TUS_B_HASH:0:2}/$TUS_B_HASH.blob"
+test ! -e "$WORK/storage/.blobs/${TUS_A_HASH:0:2}/$TUS_A_HASH.blob"
+db_sql -c "SELECT count(*) FROM storage.files f
+            WHERE f.name = 'tus-mt.txt' AND f.tenant_id IN ('$TENANT_A', '$TENANT_B')" | grep -qx 2
+# Every refusal was audited with its real reason, though the caller saw
+# the same 404 for the first three.
+for needle in \
+  'tus.access_rejected.*upload_of_other_tenant' \
+  'tus.access_rejected.*unknown_upload' \
+  'tus.access_rejected.*not_creator' \
+  'tus.create_rejected.*name_taken' \
+  'tus.admin_upload_removed' \
+  'tus.create_rejected.*base_version_changed' \
+  'tus.append_rejected.*checksum_mismatch'; do
+  grep -Eq "$needle" "$WORK/server.log" || { echo "missing audit line: $needle"; exit 1; }
+done
+# The upload A's administrator removed left no row; with the directory
+# counts above (one per tenant) that also says its bytes are gone.
+db_sql -c "SELECT count(*) FROM storage.resumable_uploads WHERE filename = 'tus-mate.txt'" | grep -qx 0
+echo "   ok: upload rows, unfinished bytes and finished blobs are per tenant; refusals audited"
+
+echo "── 61 expiry: A's unfinished upload expires, B's does not"
+db_sql -c "UPDATE storage.resumable_uploads SET expires_at = now() - interval '1 hour' WHERE id = '$A_UNFINISHED'"
+hurl --test "${VARS[@]}" --variable "a_expired=$A_UNFINISHED" 61_resumable_expiry.hurl
+for _ in $(seq 1 40); do   # the trigger may return before every tenant's run ends
+  [ "$(db_sql -c "SELECT count(*) FROM storage.resumable_uploads WHERE id = '$A_UNFINISHED'")" = 0 ] \
+    && [ ! -e "$WORK/storage/.tenants/$TENANT_A/.uploads/tus/$A_UNFINISHED" ] && break
+  sleep 0.5
+done
+db_sql -c "SELECT count(*) FROM storage.resumable_uploads WHERE id = '$A_UNFINISHED'" | grep -qx 0
+test ! -e "$WORK/storage/.tenants/$TENANT_A/.uploads/tus/$A_UNFINISHED"
+# B's unfinished upload and A's completed one were not touched.
+db_sql -c "SELECT count(*) FROM storage.resumable_uploads WHERE id = '$B_UNFINISHED' AND state = 'active'" | grep -qx 1
+test -d "$WORK/storage/.tenants/$TENANT_B/.uploads/tus/$B_UNFINISHED"
+db_sql -c "SELECT count(*) FROM storage.resumable_uploads
+            WHERE tenant_id = '$TENANT_A' AND state = 'completed'" | grep -qx 1
+for needle in 'tus.access_rejected.*expired' "tus.upload_expired.*$A_UNFINISHED"; do
+  grep -Eq "$needle" "$WORK/server.log" || { echo "missing audit line: $needle"; exit 1; }
+done
+if grep -E "tus.upload_expired.*$B_UNFINISHED" "$WORK/server.log"; then echo "B's unexpired upload was removed"; exit 1; fi
+echo "   ok: 410 at once; the job removed A's row and bytes and nothing of B's"
+
 echo "── server log: no panics, no blob access without a tenant"
-! grep -E "panicked|blob_access_without_tenant" "$WORK/server.log"
+# (`! grep` would never fail the script: `set -e` ignores a negated command.)
+if grep -E "panicked|blob_access_without_tenant" "$WORK/server.log"; then exit 1; fi
 echo "PASS: multi-tenant gate scenarios"
