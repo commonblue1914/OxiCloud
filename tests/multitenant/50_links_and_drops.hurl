@@ -431,9 +431,15 @@ GET {{base_url}}/api/batch/download?file_ids={{a_file}}
 Host: {{a_host}}
 HTTP 404
 
-GET {{base_url}}/api/search?q=only
+# Search is served in multi-tenant mode since M3 phase A, but not to a
+# link visitor (this file's cookie jar holds A's share ring): refused by
+# the visitor gate, as on a single-tenant server, instead of the tenant
+# layer's 404.
+GET {{base_url}}/api/search?query=only
 Host: {{a_host}}
-HTTP 404
+HTTP 403
+[Asserts]
+body not contains "only-a.txt"
 
 
 # ── 5. The drop, on its own hostname ─────────────────────────

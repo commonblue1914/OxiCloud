@@ -67,7 +67,7 @@ could not keep tenants apart must not start in a mode that promises it.
   `/api/admin/tenant`) and `/api/platform/*` are the default tenant's
   only.
 - Features that are not tenant-isolated yet are **forced off** in config
-  (`AppConfig::apply_multi_tenant_feature_limits`): search, music, photos,
+  (`AppConfig::apply_multi_tenant_feature_limits`): music, photos,
   places, faces, video thumbnails, external mounts, CalDAV, CardDAV,
   calendars, message bus, markdown collaboration, WOPI. Also off: ZIP /
   batch download (through a public link too), content-hash lookups and
@@ -288,6 +288,33 @@ instance's one base URL.
   The gates are the ones every other door uses, so a write past any of
   them is 507.
 
+## Search (M3 phase A)
+
+`GET /api/search`, `GET /api/search/suggest`, the Nextcloud unified
+search (`/ocs/v2.php/search`) and the Nextcloud `d:searchrequest` are
+served in multi-tenant mode; all of them go through `SearchService`.
+
+- **Names** come from SQL over `storage.files` and `storage.folders`,
+  under row-level security like every other listing.
+- **Content** comes from the one Tantivy index of the server. Every
+  document carries its file's `tenant_id`, and every query is
+  `Must`-scoped to the request's tenant before the drive filter and the
+  grant re-check (`tantivy_content_index.rs`). A task with no tenant
+  finds nothing. Content-only hits are then hydrated through SQL under
+  row-level security, so a stale or foreign id drops out there too.
+- **Indexing.** `ContentIndexWorker` lists the active tenants with queued
+  rows (platform scope, pure SQL) and drains each one inside its own
+  scope: its queue rows, its files, its cached text
+  (`storage.blob_extracted_text`, keyed by tenant and hash) and its blob
+  namespace. Suspended tenants are skipped and keep their rows. The queue
+  triggers copy the file row's tenant into the queue row.
+- The results cache is keyed by user id, which is unique across tenants;
+  flushing it (`DELETE /api/admin/search/cache`) stays a platform-tenant
+  operation.
+- When tenant deletion is built, it must also delete the tenant's index
+  documents (one `delete_term` on `tenant_id`); until then a file's own
+  delete removes its document.
+
 ## Tenant administration
 
 `/api/platform/tenants` (default tenant, Owner role, admin scope):
@@ -332,4 +359,5 @@ at `/api/admin/tenant/link-policy`.
 | WebDAV and the Nextcloud API on two tenants with the same user name, paths and upload ids: app passwords, pairings, locks, chunk sessions, versions, trash ids, drive markers and tus uploads of one tenant unknown on the other; destinations on another host refused; tenant quota reported and enforced; a deactivated user's client shut out; chunks staged per tenant; no part of an unmatched password in the log | `tests/multitenant/70_webdav_and_nextcloud.hurl` + DB, disk and log checks in `run.sh`; `multi_tenant_db_isolation.rs` step 11 |
 | An abandoned chunked upload of one tenant removed, another tenant's current one kept | `tests/multitenant/72_chunk_session_expiry.hurl` + disk checks in `run.sh`; unit test in `nextcloud_chunked_upload_service.rs` |
 | `/webdav/` listing every drive at its root: each tenant's own drives only, the same drive name in two tenants kept apart, app passwords valid after a restart | `tests/multitenant/71_webdav_drive_root.hurl` |
+| Search on two tenants with the same words in names and content: each sees only its own files, names, snippets, counts and suggestions; another tenant's file id is never a hit | `tests/multitenant/80_search.hurl` + index checks in `run.sh`; unit tests in `tantivy_content_index.rs` |
 | Context rules, routing, hostname parsing, allowlist | unit tests in `tenant_context.rs`, `tenant_routed_blob_backend.rs`, `tenant_ports.rs`, `middleware/tenant.rs` |

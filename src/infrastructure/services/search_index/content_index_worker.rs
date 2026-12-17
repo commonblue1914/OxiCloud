@@ -27,6 +27,15 @@
 //! Resource budget: single worker, one extraction at a time inside
 //! `spawn_blocking`, single-threaded Tantivy writer — the pipeline trickles
 //! along on the maintenance pool and never competes with request latency.
+//!
+//! Tenants (M3 phase A): the queue, the files and the extraction cache are
+//! tenant-scoped tables, and blobs live in per-tenant namespaces. Each tick
+//! finds the active tenants with queued rows (a platform-scope read of the
+//! queue, pure SQL) and drains each one inside that tenant's scope, so every
+//! row it reads or writes and every blob it opens is that tenant's alone,
+//! and every document it indexes carries that tenant's id. Suspended
+//! tenants are skipped, as the job scheduler skips them: their rows wait.
+//! Single-tenant mode takes the same path with the default tenant.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -35,6 +44,8 @@ use sqlx::PgPool;
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
+use crate::common::tenant_context;
+use crate::domain::entities::tenant::TenantId;
 use crate::infrastructure::services::blob_handler::BlobHandler;
 use crate::infrastructure::services::search_index::tantivy_content_index::{
     EXTRACTOR_VERSION, IndexDocRecord, TantivyContentIndex,
@@ -141,27 +152,68 @@ impl ContentIndexWorker {
         let mut ticks: u64 = 0;
         loop {
             ticker.tick().await;
-            for _ in 0..MAX_BATCHES_PER_TICK {
-                match self.drain_once().await {
-                    Ok(0) => break,
-                    Ok(drained) => {
-                        debug!("Content-index drain: processed {drained} queue row(s)");
-                        if drained < DRAIN_BATCH as usize {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        error!("Content-index drain failed (queue preserved, will retry): {e}");
-                        break;
-                    }
-                }
-            }
+            self.drain_tick().await;
 
             ticks += 1;
             if ticks.is_multiple_of(ORPHAN_SWEEP_TICKS) {
                 self.sweep_orphaned_text().await;
             }
         }
+    }
+
+    /// One tick: every active tenant with queued rows gets up to
+    /// [`MAX_BATCHES_PER_TICK`] batches, each drained inside that tenant's
+    /// scope. A tenant whose drain fails keeps its rows and does not hold
+    /// up the others.
+    async fn drain_tick(&self) {
+        let tenants = match tenant_context::platform_scope(self.tenants_with_work()).await {
+            Ok(tenants) => tenants,
+            Err(e) => {
+                error!("Content-index drain: listing tenants failed (will retry): {e}");
+                return;
+            }
+        };
+        for tenant in tenants {
+            tenant_context::scope(tenant, async {
+                for _ in 0..MAX_BATCHES_PER_TICK {
+                    match self.drain_once(tenant).await {
+                        Ok(0) => break,
+                        Ok(drained) => {
+                            debug!(
+                                %tenant,
+                                "Content-index drain: processed {drained} queue row(s)"
+                            );
+                            if drained < DRAIN_BATCH as usize {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            error!(
+                                %tenant,
+                                "Content-index drain failed (queue preserved, will retry): {e}"
+                            );
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// Active tenants with at least one queued row. Platform scope: it reads
+    /// the queue across tenants and names them, nothing more.
+    async fn tenants_with_work(&self) -> Result<Vec<TenantId>, sqlx::Error> {
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT t.id FROM auth.tenants t
+              WHERE t.state = 'active'
+                AND EXISTS (SELECT 1 FROM storage.search_index_dirty d
+                             WHERE d.tenant_id = t.id)
+              ORDER BY t.id",
+        )
+        .fetch_all(self.maintenance_pool.as_ref())
+        .await?;
+        Ok(ids.into_iter().map(TenantId).collect())
     }
 
     /// Spawn the discard-only janitor used when content search is DISABLED:
@@ -188,8 +240,13 @@ impl ContentIndexWorker {
 
     /// Startup housekeeping: drop extraction rows from other extractor
     /// versions (the reseed re-extracts them) and, when the on-disk index was
-    /// wiped, re-enqueue every live file.
+    /// wiped, re-enqueue every live file. Platform scope: both statements
+    /// cover every tenant, and the reseed names each row's tenant itself.
     async fn prepare(&self, needs_reseed: bool) -> Result<(), sqlx::Error> {
+        tenant_context::platform_scope(self.prepare_all_tenants(needs_reseed)).await
+    }
+
+    async fn prepare_all_tenants(&self, needs_reseed: bool) -> Result<(), sqlx::Error> {
         let dropped = sqlx::query("DELETE FROM storage.blob_extracted_text WHERE extractor <> $1")
             .bind(EXTRACTOR_VERSION)
             .execute(self.maintenance_pool.as_ref())
@@ -201,8 +258,8 @@ impl ContentIndexWorker {
 
         if needs_reseed {
             let queued = sqlx::query(
-                "INSERT INTO storage.search_index_dirty (file_id, op)
-                 SELECT id, 'upsert' FROM storage.files WHERE NOT is_trashed",
+                "INSERT INTO storage.search_index_dirty (file_id, op, tenant_id)
+                 SELECT id, 'upsert', tenant_id FROM storage.files WHERE NOT is_trashed",
             )
             .execute(self.maintenance_pool.as_ref())
             .await?
@@ -212,9 +269,12 @@ impl ContentIndexWorker {
         Ok(())
     }
 
-    /// Drain and process one queue batch. Returns the number of queue rows
-    /// consumed (0 = queue empty).
-    async fn drain_once(&self) -> Result<usize, sqlx::Error> {
+    /// Drain and process one queue batch of `tenant`'s. Runs inside that
+    /// tenant's scope: row-level security confines every statement to its
+    /// rows, and the blob reads to its namespace. Returns the number of
+    /// queue rows consumed (0 = queue empty).
+    async fn drain_once(&self, tenant: TenantId) -> Result<usize, sqlx::Error> {
+        let tenant_id = tenant.to_string();
         let rows: Vec<(i64, Uuid, String)> = sqlx::query_as(
             "SELECT id, file_id, op FROM storage.search_index_dirty ORDER BY id LIMIT $1",
         )
@@ -316,6 +376,7 @@ impl ContentIndexWorker {
                 .map(|t| truncate_on_char(t, PREVIEW_BYTES));
             records.push(IndexDocRecord {
                 file_id: file_id.to_string(),
+                tenant_id: tenant_id.clone(),
                 user_id: String::new(),
                 drive_id,
                 name,
@@ -416,16 +477,20 @@ impl ContentIndexWorker {
         }
     }
 
-    /// Drop extraction rows whose blob no longer backs any live file. Uses
-    /// the `idx_files_blob_hash` index; runs hourly on the maintenance pool.
+    /// Drop extraction rows whose blob no longer backs any live file of
+    /// the same tenant. Uses the `idx_files_blob_hash` index; runs hourly on
+    /// the maintenance pool, in platform scope (pure SQL over every
+    /// tenant's rows). The tenant match matters: the same bytes in another
+    /// tenant are that tenant's blob, and must not keep this row alive.
     async fn sweep_orphaned_text(&self) {
-        match sqlx::query(
+        let sweep = sqlx::query(
             "DELETE FROM storage.blob_extracted_text bet
-              WHERE NOT EXISTS (SELECT 1 FROM storage.files f WHERE f.blob_hash = bet.blob_hash)",
+              WHERE NOT EXISTS (SELECT 1 FROM storage.files f
+                                 WHERE f.blob_hash = bet.blob_hash
+                                   AND f.tenant_id = bet.tenant_id)",
         )
-        .execute(self.maintenance_pool.as_ref())
-        .await
-        {
+        .execute(self.maintenance_pool.as_ref());
+        match tenant_context::platform_scope(sweep).await {
             Ok(result) if result.rows_affected() > 0 => {
                 debug!(
                     "Content-index sweep: dropped {} orphaned extraction row(s)",

@@ -9,8 +9,16 @@
 //!
 //! Index layout: one document per live file.
 //! * `file_id`  — raw term, stored. Identity for upsert (delete_term + add).
-//! * `user_id`  — raw term. Every query is `Must`-filtered by it, and hits
-//!   are re-validated through SQL hydration afterwards (defense in depth).
+//! * `tenant_id` — raw term. Every query is `Must`-filtered by the tenant
+//!   the request runs for (`tenant_context::current()`); a task with no
+//!   tenant gets no hits. The index holds every tenant's documents, as the
+//!   database holds every tenant's rows: the term filter is what keeps them
+//!   apart, the drive filter and the SQL hydration under row-level security
+//!   stand behind it.
+//! * `user_id`  — raw term, always `""` since D7 (kept from the D0 window).
+//! * `drive_id` — raw term. Every query is `Must`-filtered by the caller's
+//!   accessible drives, and hits are re-validated through SQL hydration
+//!   afterwards (defense in depth).
 //! * `name`     — tokenized file name (boosted 3x at query time).
 //! * `content`  — tokenized extracted text (never stored — the index stays
 //!   small; snippets come from `preview`).
@@ -33,6 +41,8 @@ use uuid::Uuid;
 
 use crate::application::ports::content_index_ports::{ContentHitDto, ContentIndexPort};
 use crate::common::errors::DomainError;
+use crate::common::tenant_context;
+use crate::domain::entities::tenant::TenantId;
 
 /// Bump whenever the Tantivy schema OR the text extractor output changes in a
 /// way that requires re-indexing. A mismatch with the on-disk marker wipes the
@@ -45,11 +55,17 @@ use crate::common::errors::DomainError;
 ///       deploy, every operator's index is wiped and reseeded against
 ///       the post-D0 schema (the worker drains the dirty queue with
 ///       drive_id-aware records).
-pub const INDEX_SCHEMA_VERSION: &str = "2";
+///   3 — M3 phase A added `tenant_id`: search is served in multi-tenant
+///       mode, and every query is `Must`-scoped to the request's tenant.
+///       The extractor output did not change, so [`EXTRACTOR_VERSION`]
+///       stays: the reseed re-indexes from the cached text without
+///       extracting anything again.
+pub const INDEX_SCHEMA_VERSION: &str = "3";
 
 /// Recorded in `storage.blob_extracted_text.extractor`; rows from another
 /// version are dropped at worker startup (the reseed re-extracts them).
-/// Keep in lockstep with [`INDEX_SCHEMA_VERSION`].
+/// Bump it whenever the text extractor's OUTPUT changes; a schema-only
+/// change ([`INDEX_SCHEMA_VERSION`]) re-indexes from the cached text.
 pub const EXTRACTOR_VERSION: &str = "rust-native-1";
 
 /// Marker file inside the index directory carrying the schema version.
@@ -80,6 +96,9 @@ const PREFIX_MIN_CHARS: usize = 3;
 #[derive(Debug)]
 pub struct IndexDocRecord {
     pub file_id: String,
+    /// Owning tenant — the file row's `tenant_id`, written verbatim into
+    /// the `tenant_id` STRING field every query is scoped by.
+    pub tenant_id: String,
     pub user_id: String,
     /// Owning drive — written verbatim into the `drive_id` STRING field
     /// for set-membership filtering at query time. The user_id field is
@@ -94,6 +113,7 @@ pub struct IndexDocRecord {
 #[derive(Clone, Copy)]
 struct IndexFields {
     file_id: Field,
+    tenant_id: Field,
     user_id: Field,
     drive_id: Field,
     name: Field,
@@ -118,6 +138,7 @@ impl TantivyContentIndex {
         let mut builder = Schema::builder();
         let fields = IndexFields {
             file_id: builder.add_text_field("file_id", STRING | STORED),
+            tenant_id: builder.add_text_field("tenant_id", STRING),
             user_id: builder.add_text_field("user_id", STRING),
             drive_id: builder.add_text_field("drive_id", STRING),
             name: builder.add_text_field("name", TEXT),
@@ -240,6 +261,7 @@ impl TantivyContentIndex {
             writer.delete_term(Term::from_field_text(self.fields.file_id, &record.file_id));
             let mut document = doc!(
                 self.fields.file_id => record.file_id,
+                self.fields.tenant_id => record.tenant_id,
                 self.fields.user_id => record.user_id,
                 self.fields.drive_id => record.drive_id,
                 self.fields.name => record.name,
@@ -281,13 +303,19 @@ impl TantivyContentIndex {
 
     /// Build the scored query: every token must match (in name OR content,
     /// exact OR fuzzy OR — for the last token — prefix), and the whole thing
-    /// is `Must`-scoped to the caller's accessible drives.
+    /// is `Must`-scoped to the request's tenant AND the caller's accessible
+    /// drives.
     ///
     /// The drive filter is expressed as a BoolQuery with `Should` arms —
     /// at least one drive_id must match — wrapped under an outer `Must`.
     /// Equivalent to a TermSetQuery; this form avoids the API churn of
     /// rebuilding the same shape across Tantivy versions.
-    fn build_query(fields: IndexFields, drive_ids: &[String], tokens: &[String]) -> Box<dyn Query> {
+    fn build_query(
+        fields: IndexFields,
+        tenant_id: &str,
+        drive_ids: &[String],
+        tokens: &[String],
+    ) -> Box<dyn Query> {
         // Drive-membership Must clause: union of Term(drive_id = $each).
         let drive_alternatives: Vec<(Occur, Box<dyn Query>)> = drive_ids
             .iter()
@@ -299,8 +327,16 @@ impl TantivyContentIndex {
                 (Occur::Should, q)
             })
             .collect();
-        let mut clauses: Vec<(Occur, Box<dyn Query>)> =
-            vec![(Occur::Must, Box::new(BooleanQuery::new(drive_alternatives)))];
+        let mut clauses: Vec<(Occur, Box<dyn Query>)> = vec![
+            (
+                Occur::Must,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(fields.tenant_id, tenant_id),
+                    IndexRecordOption::Basic,
+                )),
+            ),
+            (Occur::Must, Box::new(BooleanQuery::new(drive_alternatives))),
+        ];
 
         let last = tokens.len().saturating_sub(1);
         for (i, token) in tokens.iter().enumerate() {
@@ -364,6 +400,7 @@ impl TantivyContentIndex {
         searcher: tantivy::Searcher,
         analyzer: TextAnalyzer,
         fields: IndexFields,
+        tenant_id: &str,
         drive_ids: &[String],
         raw_query: &str,
         limit: usize,
@@ -373,7 +410,7 @@ impl TantivyContentIndex {
             return Ok(Vec::new());
         }
 
-        let query = Self::build_query(fields, drive_ids, &tokens);
+        let query = Self::build_query(fields, tenant_id, drive_ids, &tokens);
         let top_docs = searcher
             .search(&query, &TopDocs::with_limit(limit.max(1)).order_by_score())
             .map_err(|e| DomainError::internal_error("ContentIndex", format!("search: {e}")))?;
@@ -427,14 +464,25 @@ impl TantivyContentIndex {
     }
 }
 
-#[async_trait]
-impl ContentIndexPort for TantivyContentIndex {
-    async fn search_content(
+impl TantivyContentIndex {
+    /// The search behind [`ContentIndexPort::search_content`], for an
+    /// explicit tenant. `None` — a task that runs for no tenant — finds
+    /// nothing: in multi-tenant mode that is the only safe answer, and it
+    /// is what every other tenant-scoped read does outside a scope.
+    async fn search_for_tenant(
         &self,
+        tenant: Option<TenantId>,
         accessible_drive_ids: &[Uuid],
         query: &str,
         limit: usize,
     ) -> Result<Vec<ContentHitDto>, DomainError> {
+        let Some(tenant) = tenant else {
+            tracing::warn!(
+                target: "oxicloud::search",
+                "content search outside a tenant scope: no hits returned",
+            );
+            return Ok(Vec::new());
+        };
         // No accessible drives → no hits, no Tantivy work. Matches the
         // anti-enumeration semantics (empty filter set returns empty
         // results without any side channel).
@@ -445,14 +493,35 @@ impl ContentIndexPort for TantivyContentIndex {
         let searcher = self.reader.searcher();
         let analyzer = self.analyzer.clone();
         let fields = self.fields;
+        let tenant_id = tenant.to_string();
         let drive_ids: Vec<String> = accessible_drive_ids.iter().map(|d| d.to_string()).collect();
         let query = query.to_owned();
 
         tokio::task::spawn_blocking(move || {
-            Self::search_blocking(searcher, analyzer, fields, &drive_ids, &query, limit)
+            Self::search_blocking(
+                searcher, analyzer, fields, &tenant_id, &drive_ids, &query, limit,
+            )
         })
         .await
         .map_err(|e| DomainError::internal_error("ContentIndex", format!("join: {e}")))?
+    }
+}
+
+#[async_trait]
+impl ContentIndexPort for TantivyContentIndex {
+    async fn search_content(
+        &self,
+        accessible_drive_ids: &[Uuid],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ContentHitDto>, DomainError> {
+        self.search_for_tenant(
+            tenant_context::current(),
+            accessible_drive_ids,
+            query,
+            limit,
+        )
+        .await
     }
 }
 
@@ -460,9 +529,13 @@ impl ContentIndexPort for TantivyContentIndex {
 mod tests {
     use super::*;
 
+    /// The tenant every single-tenant test record belongs to.
+    const TENANT: &str = "00000000-0000-4000-8000-000000000001";
+
     fn record(file_id: &str, user_id: &str, name: &str, content: Option<&str>) -> IndexDocRecord {
         IndexDocRecord {
             file_id: file_id.to_owned(),
+            tenant_id: TENANT.to_owned(),
             user_id: user_id.to_owned(),
             // Tests stamp a placeholder drive_id derived from user_id so the
             // record satisfies the post-D0 schema. Query-side filtering by
@@ -475,6 +548,15 @@ mod tests {
     }
 
     fn search(index: &TantivyContentIndex, user_id: &str, query: &str) -> Vec<ContentHitDto> {
+        search_in(index, TENANT, user_id, query)
+    }
+
+    fn search_in(
+        index: &TantivyContentIndex,
+        tenant_id: &str,
+        user_id: &str,
+        query: &str,
+    ) -> Vec<ContentHitDto> {
         // Force a reader reload — OnCommitWithDelay is asynchronous and tests
         // must observe the commit immediately.
         index.reader.reload().unwrap();
@@ -487,11 +569,97 @@ mod tests {
             index.reader.searcher(),
             index.analyzer.clone(),
             index.fields,
+            tenant_id,
             &drive_ids,
             query,
             32,
         )
         .unwrap()
+    }
+
+    /// M3 phase A: search is served in multi-tenant mode, and the index
+    /// holds every tenant's documents. Two tenants' records here share a
+    /// drive id on purpose, so the drive filter cannot tell them apart and
+    /// only the tenant clause can: dropping it from `build_query` lets
+    /// tenant B's name, content and snippet reach tenant A.
+    #[test]
+    fn tenant_clause_alone_keeps_tenants_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, _) = TantivyContentIndex::open_or_rebuild(dir.path()).unwrap();
+        let tenant_b = "6f1c2c1e-0000-4000-8000-00000000000b";
+        let mut theirs = record(
+            "b1",
+            "u",
+            "tenantsecret-plan.txt",
+            Some("tenantsecret quarterly figures"),
+        );
+        theirs.tenant_id = tenant_b.to_owned();
+        index
+            .apply_batch(
+                vec![
+                    record("a1", "u", "ours.txt", Some("tenantsecret of our own")),
+                    theirs,
+                ],
+                Vec::new(),
+            )
+            .unwrap();
+
+        let ids = |hits: Vec<ContentHitDto>| -> Vec<String> {
+            hits.into_iter().map(|h| h.file_id).collect()
+        };
+        assert_eq!(ids(search_in(&index, TENANT, "u", "tenantsecret")), ["a1"]);
+        assert_eq!(
+            ids(search_in(&index, tenant_b, "u", "tenantsecret")),
+            ["b1"]
+        );
+        // A name match of the other tenant's file is not reachable either.
+        assert!(search_in(&index, TENANT, "u", "plan").is_empty());
+        // Nor is anything for a tenant with no documents.
+        assert!(
+            search_in(
+                &index,
+                "6f1c2c1e-0000-4000-8000-00000000000c",
+                "u",
+                "tenantsecret"
+            )
+            .is_empty()
+        );
+    }
+
+    /// A task that runs for no tenant (multi-tenant mode outside a scope,
+    /// e.g. a plain `tokio::spawn` from a request) gets no hits, however
+    /// many drives it names: the fail-closed rule every tenant-scoped
+    /// read follows.
+    #[tokio::test]
+    async fn no_tenant_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (index, _) = TantivyContentIndex::open_or_rebuild(dir.path()).unwrap();
+        let drive = Uuid::from_u128(7);
+        let mut doc = record("f1", "u", "visible.txt", Some("needle"));
+        doc.drive_id = drive.to_string();
+        index.apply_batch(vec![doc], Vec::new()).unwrap();
+        index.reader.reload().unwrap();
+
+        let tenant = TenantId(Uuid::parse_str(TENANT).unwrap());
+        let found =
+            |hits: Vec<ContentHitDto>| hits.into_iter().map(|h| h.file_id).collect::<Vec<_>>();
+        // Control: with its tenant, the same call finds the document.
+        assert_eq!(
+            found(
+                index
+                    .search_for_tenant(Some(tenant), &[drive], "needle", 10)
+                    .await
+                    .unwrap()
+            ),
+            ["f1"]
+        );
+        assert!(
+            index
+                .search_for_tenant(None, &[drive], "needle", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

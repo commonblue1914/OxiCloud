@@ -326,7 +326,8 @@ HTTP 404
 # ── 5. Surfaces that are off in multi-tenant mode ─────────────
 
 # (WebDAV, the Nextcloud API and app passwords were in this list until M2
-# phase E; 70_webdav_and_nextcloud.hurl pins what they do now.)
+# phase E; 70_webdav_and_nextcloud.hurl pins what they do now. Search was
+# until M3 phase A; 80_search.hurl pins it.)
 
 PROPFIND {{base_url}}/caldav/
 Host: {{a_host}}
@@ -347,7 +348,8 @@ GET {{base_url}}/.well-known/caldav
 Host: {{a_host}}
 HTTP 404
 
-GET {{base_url}}/api/search?q=same
+# Search is served now (M3 phase A), and is read only.
+POST {{base_url}}/api/search
 Host: {{a_host}}
 Authorization: Bearer {{a_token}}
 HTTP 404
