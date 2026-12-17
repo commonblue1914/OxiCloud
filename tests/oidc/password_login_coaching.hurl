@@ -20,7 +20,7 @@
 #     password login:
 #     Same uniform 401; captured email is a REAL login email with a
 #     clickable one-click magic-link URL (standard
-#     "Sign in to OxiCloud" subject + a `/magic/v1/<token>` link in
+#     "Sign in to OxiNimbus" subject + a `/magic/v1/<token>` link in
 #     the body). The user tried to sign in, we know their account
 #     signs in via mailbox link, so we hand them the link they'd
 #     otherwise have to type into the login page a second time —
@@ -86,18 +86,21 @@ HTTP 200
 [Asserts]
 jsonpath "$.to"      == "oidc@example.com"
 # Login-side OIDC subject — same copy as the magic-link-side oidc
-# coaching ("Sign in to OxiCloud via SSO") because the destination
+# coaching ("Sign in to OxiNimbus via SSO") because the destination
 # method is the same. A regression that routed the login-side path
 # to the magic-link-side template (`coaching.oidc` instead of
 # `login_coaching.oidc`) would still pass this subject assertion but
 # fail the body assertion below.
-jsonpath "$.subject" == "Sign in to OxiCloud via SSO"
+# The product name in these emails comes from the server.* locale keys;
+# this file was missed by the OxiNimbus rename and failed until the
+# three assertions here were renamed too.
+jsonpath "$.subject" == "Sign in to OxiNimbus via SSO"
 # Body MUST frame the attempted method: "tried to sign in with a
 # password" is the login-side wording. The magic-link-side oidc
 # template says "requested a sign-in link" instead — using that
 # template here would mislead the user into thinking they'd
 # requested a magic-link they never asked for.
-jsonpath "$.text_body" contains "tried to sign in to your OxiCloud account with a password"
+jsonpath "$.text_body" contains "tried to sign in to your OxiNimbus account with a password"
 jsonpath "$.text_body" contains "Sign in with SSO"
 # No magic-link token path — federated identities are IdP-owned and
 # must NEVER receive a session-primitive via mailbox possession,
@@ -146,10 +149,10 @@ HTTP 200
 jsonpath "$.to"      == "pwless-login-recovery@oxicloud.local"
 # Standard login-link subject — same as `server.magic_link.email.login`.
 # A regression that routed Row 2 through the Row 1 SSO-coaching
-# template would land "Sign in to OxiCloud via SSO" here and the
+# template would land "Sign in to OxiNimbus via SSO" here and the
 # assertion trips. The matching "/magic/v1/" body assertion below
 # then catches the inverse mistake (right subject, no token minted).
-jsonpath "$.subject" == "Sign in to OxiCloud"
+jsonpath "$.subject" == "Sign in to OxiNimbus"
 # Body MUST carry a clickable magic-link URL. The one-click recovery
 # is the whole point of Row 2 — a regression that dropped the mint
 # but kept dispatch would still fire an email but it would be a
