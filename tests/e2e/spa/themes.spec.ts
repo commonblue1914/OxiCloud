@@ -343,7 +343,7 @@ test('default colors remain usable when the theme request fails', async ({ page 
     probe.remove();
     return color;
   });
-  expect(accent).toBe('rgb(255, 94, 58)');
+  expect(accent).toBe('rgb(52, 116, 189)');
 });
 
 test('menu gradient is a usable background in both color schemes', async ({ page }) => {

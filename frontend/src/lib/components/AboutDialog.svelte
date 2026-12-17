@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { apiFetch } from '$lib/api/client';
 	import Icon from '$lib/icons/Icon.svelte';
+	import BrandLogo from './BrandLogo.svelte';
 	import { t } from '$lib/i18n/index.svelte';
 
 	let { open = $bindable(false) }: { open?: boolean } = $props();
@@ -35,11 +36,7 @@
 	<div class="about-overlay" onclick={(e) => e.target === e.currentTarget && (open = false)}>
 		<div class="about-modal" role="dialog" aria-modal="true" aria-labelledby="about-modal-title">
 			<div class="about-modal__logo">
-				<svg viewBox="95 67 320 320" aria-hidden="true">
-					<path
-						d="M345 310c32 0 58-26 58-58s-26-58-58-58c-6.2 0-12 0.9-17.5 2.7C318 166 289 143 255 143c-34.3 0-63.1 22.6-73 53.7C176.9 195.7 171 195 165 195c-32 0-58 26-58 58s26 58 58 58h180z"
-					/>
-				</svg>
+				<BrandLogo width={96} />
 			</div>
 			<h2 id="about-modal-title" class="about-modal__title">OxiNimbus</h2>
 			<div class="about-modal__version">{appVersion || 'v…'}</div>
@@ -123,17 +120,8 @@
 	}
 
 	.about-modal__logo {
-		/* 73px (not 64) so the cloud keeps its rendered scale after the viewBox
-		   grew 280→320 to stop clipping its left bulge: 73/320 ≈ 64/280. */
-		width: 73px;
-		height: 73px;
-		color: var(--color-accent);
-	}
-
-	.about-modal__logo svg {
-		width: 100%;
-		height: 100%;
-		fill: currentColor;
+		display: flex;
+		justify-content: center;
 	}
 
 	.about-modal__title {

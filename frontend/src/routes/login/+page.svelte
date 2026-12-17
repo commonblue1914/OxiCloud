@@ -2,6 +2,7 @@
 	// Route-scoped styles: kept off the global critical path (Vite code-splits
 	// this into the /login route chunk, loaded only when this page renders).
 	import '$lib/styles/ported/auth.css';
+	import BrandLogo from '$lib/components/BrandLogo.svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { resolveDynamic, safeRedirectTarget } from '$lib/utils/appPath';
@@ -810,11 +811,7 @@
 		<div class="auth-panel">
 			<div class="auth-logo">
 				<div class="auth-logo-icon">
-					<svg viewBox="95 67 320 320" aria-hidden="true">
-						<path
-							d="M345 310c32 0 58-26 58-58s-26-58-58-58c-6.2 0-12 0.9-17.5 2.7C318 166 289 143 255 143c-34.3 0-63.1 22.6-73 53.7C176.9 195.7 171 195 165 195c-32 0-58 26-58 58s26 58 58 58h180z"
-						/>
-					</svg>
+					<BrandLogo width={64} />
 				</div>
 				<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Nimbus</div>
 			</div>

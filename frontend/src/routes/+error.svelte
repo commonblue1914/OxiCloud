@@ -116,8 +116,8 @@
 	}
 
 	/* The logo in its own colour. `--color-accent` is the one accent token
-	   with no `light-dark()` in it (#ff5e3a flat), which is what the mark
-	   needs: the brand orange is the brand orange on either ground. */
+	   with no `light-dark()` in it (#3474bd flat), which is what the mark
+	   needs: the brand blue is the brand blue on either ground. */
 	.errpage__cloud {
 		fill: var(--color-accent);
 	}

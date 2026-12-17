@@ -85,6 +85,15 @@ Code comments and engineering docs (`docs/plan/`, `docs/architecture/`)
 may keep saying OxiCloud. **Never edit a migration to rename anything** —
 sqlx checksums applied migrations and refuses to boot on a change.
 
+The logo is the blue cloud with the N. Its geometry lives in
+`frontend/src/lib/icons/brandMark.ts`; the static files under
+`frontend/static/logo/` and the Askama pages keep literal copies, and
+`frontend/src/lib/components/BrandLogo.test.ts` fails if one drifts.
+Buttons and links use the logo's blue: `--color-accent` (#3474bd) and
+friends in `resources/themes/tokens.css`, locked together with the logo
+gradient by `scripts/check-brand-drift.mjs`. The optional Basalt and
+Slate themes keep their own palettes.
+
 Credit is not optional: `LICENSE` keeps OxiCloud's copyright notice, and
 the About dialog (`user_menu.based_on`) and README say OxiNimbus is based
 on OxiCloud, which is a trademark of the OxiCloud project.
@@ -93,7 +102,15 @@ After pulling from upstream, rename the new strings a person reads:
 `git grep -n 'OxiCloud' -- frontend/src frontend/static templates src`.
 Pins that fail when the old name comes back: `frontend/src/lib/i18n/brand.test.ts`
 (locales), `tests/api/nc_status_capabilities.hurl` (Nextcloud product
-name) and `tests/api/nc_auth_failures.hurl` (realm). The `docs/` site is
+name) and `tests/api/nc_auth_failures.hurl` (realm). Server emails take
+their text from the `server.*` keys in `frontend/static/locales/*.json`, so
+the tests that read captured mail pin the name too:
+`tests/oidc/magic_link_coaching.hurl`, `tests/oidc/password_login_coaching.hurl`
+and `tests/api/jobs_notify.hurl`. A new upstream test that asserts on
+visible text needs the same rename:
+`git grep -nE '(jsonpath|header|body|toHave|toContain).*OxiCloud' -- tests/`
+(file contents read back from fixtures such as `hello.txt`, the ID3 and EXIF
+sample tags and test `PRODID`s are input data and stay). The `docs/` site is
 still upstream's text and points at upstream's images and binaries; it is
 renamed once OxiNimbus publishes its own.
 

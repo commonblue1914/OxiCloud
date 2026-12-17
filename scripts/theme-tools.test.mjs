@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
-const gradient = 'linear-gradient(135deg, #ff5e3a 0%, #ff8a5c 100%)';
+const gradient = 'linear-gradient(135deg, #70b6ee 0%, #2c5a87 100%)';
 
 function fixture(run) {
     const root = mkdtempSync(join(tmpdir(), 'oxicloud-theme-tools-'));

@@ -84,18 +84,16 @@ body {
 	margin-bottom: var(--space-6);
 }
 
+/* Holds the colour mark inline — no accent tile behind it, matching the
+   SPA's `BrandLogo` on the sign-in pages. */
 .auth-logo-icon {
-	width: 40px;
-	height: 40px;
-	border-radius: var(--radius-lg);
-	background: var(--color-accent);
 	display: grid;
 	place-items: center;
 }
 
 .auth-logo-icon svg {
-	width: 26px;
-	height: 26px;
+	width: 52px;
+	height: auto;
 }
 
 .auth-logo-text {

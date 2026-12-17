@@ -1,10 +1,13 @@
 <script lang="ts">
+	import BrandLogo from './BrandLogo.svelte';
+
 	/**
-	 * The OxiCloud wordmark: cloud glyph + product name.
+	 * The OxiNimbus wordmark: the colour mark + product name.
 	 *
 	 * Extracted from `AppShell`'s sidebar header so the public-share page can
-	 * show the same brand without copying the SVG path — a duplicated glyph is
-	 * the kind of thing that silently diverges the next time the mark changes.
+	 * show the same brand without copying the SVG — a duplicated glyph is the
+	 * kind of thing that silently diverges the next time the mark changes. The
+	 * mark itself is `BrandLogo`, shared with the sign-in pages.
 	 *
 	 * Styling comes from the global `.logo-container` / `.logo` / `.app-name`
 	 * rules in `styles/ported/sidebar.css`, unchanged.
@@ -30,11 +33,7 @@
 
 {#snippet mark()}
 	<div class="logo">
-		<svg viewBox="95 67 320 320" aria-hidden="true">
-			<path
-				d="M345 310c32 0 58-26 58-58s-26-58-58-58c-6.2 0-12 0.9-17.5 2.7C318 166 289 143 255 143c-34.3 0-63.1 22.6-73 53.7C176.9 195.7 171 195 165 195c-32 0-58 26-58 58s26 58 58 58h180z"
-			/>
-		</svg>
+		<BrandLogo width={44} />
 	</div>
 	<div class="app-name">OxiNimbus</div>
 {/snippet}

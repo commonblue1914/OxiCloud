@@ -55,23 +55,13 @@
     margin-bottom: var(--space-5);
 }
 
+/* Holds the colour mark (`BrandLogo`) — no accent tile behind it, so the
+   logo keeps its own blue whatever accent the theme picks. */
 .auth-logo-icon {
-    width: 52px;
-    height: 52px;
-    background: var(--color-accent-gradient);
-    border-radius: 14px;
     display: flex;
     align-items: center;
     justify-content: center;
     margin-right: var(--space-3);
-    /* Tighter glow (negative spread) reads more premium than a wide halo. */
-    box-shadow: 0 4px 14px -4px var(--color-accent-shadow);
-}
-
-.auth-logo-icon svg {
-    width: 30px;
-    height: 30px;
-    fill: var(--color-on-accent);
 }
 
 .auth-logo-text {
