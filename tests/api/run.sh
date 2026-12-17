@@ -273,6 +273,16 @@ seed_mount_fixtures() {
     TZ=UTC touch -t "$MOUNT_FIXTURE_MTIME_TOUCH" \
       "$MOUNT_FIXTURE_ROOT/$surface/$MOUNT_FIXTURE_MTIME_FILE"
   done
+  # external_mounts_replace.hurl. No trailing newlines: it compares bodies.
+  local r="$MOUNT_FIXTURE_ROOT/replace"
+  mkdir -p "$r/s" "$r/b/t"
+  printf src > "$r/x.txt"
+  printf old-y > "$r/y.txt"
+  printf src-i > "$r/s/i.txt"
+  printf bystander > "$r/b/x.txt"
+  printf old-1 > "$r/b/y1.txt"
+  printf old-2 > "$r/b/y2.txt"
+  printf old-t > "$r/b/t/old.txt"
 }
 
 cleanup() {
@@ -695,6 +705,7 @@ HURL_FILES=( \
   # rather than looking like three unrelated breakages.
   "$API_DIR/external_mounts_rest.hurl" \
   "$API_DIR/external_mounts_webdav.hurl" \
+  "$API_DIR/external_mounts_replace.hurl" \
   "$API_DIR/chunked_upload_cap.hurl" \
   "$API_DIR/nc_auth_failures.hurl" \
   "$API_DIR/dedup_create.hurl" \
@@ -772,6 +783,7 @@ HURL_FILES=( \
   "$API_DIR/webdav_permissions.hurl" \
   "$API_DIR/webdav_nested_move_cascade.hurl" \
   "$API_DIR/webdav_move_copy_overwrite_regression.hurl" \
+  "$API_DIR/move_replace_regression.hurl" \
   "$API_DIR/nfc_normalization.hurl" \
   "$API_DIR/webdav_sync_collection.hurl" \
   "$API_DIR/nc_webdav_sync_collection.hurl" \
@@ -843,6 +855,7 @@ seed_mount_fixtures
 hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test --jobs 1 \
   --variable "mount_rest_root=$MOUNT_FIXTURE_ROOT/rest" \
   --variable "mount_webdav_root=$MOUNT_FIXTURE_ROOT/webdav" \
+  --variable "mount_replace_root=$MOUNT_FIXTURE_ROOT/replace" \
   --variable "mount_mtime_file=$MOUNT_FIXTURE_MTIME_FILE" \
   "${SELECTED_HURL[@]}"
 

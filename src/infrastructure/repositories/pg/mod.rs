@@ -11,6 +11,7 @@ mod contact_persistence_dto;
 mod contact_pg_repository;
 pub mod contact_sync_change_pg_repository;
 mod device_code_pg_repository;
+mod displacement;
 mod drive_pg_repository;
 mod external_mount_repository;
 mod face_pg_repository;

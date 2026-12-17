@@ -8,7 +8,7 @@
 //! column (O(1) per lookup), so no recursive CTEs are needed.
 
 use moka::sync::Cache;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::path::PathBuf;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -20,7 +20,9 @@ use crate::common::errors::DomainError;
 use crate::domain::entities::file::File;
 use crate::domain::services::name_conflict::{ConflictPolicy, NameKind};
 use crate::domain::services::path_service::{normalize_storage_name, normalize_storage_name_owned};
+use crate::domain::services::placement::{Displaced, DisplacedFate, ParentChange, Relocation};
 
+use super::displacement::{self, Placed};
 use super::name_conflict_pg::{CandidateInsertError, elect_and_insert_in_tx};
 use super::transaction_utils::retry_on_deadlock;
 use crate::infrastructure::services::blob_handler::BlobHandler;
@@ -208,25 +210,19 @@ impl FileBlobWriteRepository {
     }
 
     /// Look up the materialized folder path. O(1) — no recursive CTE.
+    ///
+    /// Runs inside the transaction of the move or copy: after the commit, an
+    /// error here would report a change as failed that has happened.
     async fn lookup_folder_path(
-        &self,
-        folder_id: Option<&str>,
-    ) -> Result<Option<String>, DomainError> {
+        conn: &mut PgConnection,
+        folder_id: Option<Uuid>,
+    ) -> Result<Option<String>, sqlx::Error> {
         match folder_id {
-            Some(fid) => {
-                let path: String =
-                    sqlx::query_scalar("SELECT path FROM storage.folders WHERE id = $1::uuid")
-                        .bind(fid)
-                        .fetch_optional(self.pool.as_ref())
-                        .await
-                        .map_err(|e| {
-                            DomainError::internal_error(
-                                "FileBlobWrite",
-                                format!("folder path: {e}"),
-                            )
-                        })?
-                        .ok_or_else(|| DomainError::not_found("Folder", fid))?;
-                Ok(Some(path))
+            Some(id) => {
+                sqlx::query_scalar("SELECT path FROM storage.folders WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(conn)
+                    .await
             }
             None => Ok(None),
         }
@@ -260,6 +256,58 @@ impl FileBlobWriteRepository {
             updated_by,
         )
         .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("entity: {e}")))
+    }
+
+    /// Refreshes `category_order` after a rename. It follows the NAME, not
+    /// just the MIME: renaming `notes` to `notes.ini` changes the category
+    /// (Text -> Config) while the MIME stays `text/plain`. The column is what
+    /// the search type filter MATCHES on — not `mime_type` — so a stale value
+    /// leaves the file sorting and filtering under its previous type,
+    /// silently, until something else rewrites it.
+    ///
+    /// A statement of its own, because the new value needs
+    /// `category_order_for` and that mapping lives in Rust: re-encoding it in
+    /// SQL is what `20260527000001_files_category_order.sql` warns against.
+    /// `IS DISTINCT FROM` means the common rename — one that does not change
+    /// the extension class — writes nothing at all. `updated_at` is
+    /// deliberately NOT touched: the rename already bumped it, and a second
+    /// bump would move the ETag twice for one user action.
+    async fn refresh_category_order(&self, file_id: Uuid, name: &str, mime_type: &str) {
+        if let Err(e) = sqlx::query(
+            "UPDATE storage.files
+                SET category_order = $2
+              WHERE id = $1 AND category_order IS DISTINCT FROM $2",
+        )
+        .bind(file_id)
+        .bind(category_order_for(name, mime_type))
+        .execute(self.pool.as_ref())
+        .await
+        {
+            // Best-effort: the rename has committed and is what the caller
+            // asked for. A stale category is a wrong search bucket, not
+            // lost data, and `content_rescan` recomputes it — so this is
+            // logged rather than failing the rename and leaving the user
+            // unable to rename a file at all.
+            tracing::warn!(
+                target: "oxicloud::files",
+                error = %e,
+                file_id = %file_id,
+                "rename committed but category_order was not refreshed; the \
+                 file may sort and filter under its previous type until \
+                 content_rescan runs"
+            );
+        }
+    }
+
+    /// Drops the read-side file_id → blob_hash mapping of a replaced file
+    /// whose row is gone.
+    fn forget_deleted(&self, displaced: Option<&Displaced>) {
+        if let Some(item) = displaced
+            && item.kind == NameKind::File
+            && item.fate == DisplacedFate::Delete
+        {
+            self.hash_cache.invalidate(&item.id.to_string());
+        }
     }
 
     /// Derive `drive_id` from the parent folder. Post-D7: only the
@@ -1042,104 +1090,137 @@ impl FileWritePort for FileBlobWriteRepository {
         }
     }
 
-    async fn move_file(
+    async fn relocate_file(
         &self,
         file_id: &str,
-        target_folder_id: Option<String>,
+        to: &Relocation,
+        displaced: Option<&Displaced>,
         caller_id: Uuid,
     ) -> Result<File, DomainError> {
-        // If moving to a different folder, get the new user_id (must be same user).
-        //
-        // §14: `updated_by = $3` (caller_id) — the caller mutated this
-        // row. The previous COALESCE derived authorship from the
-        // destination folder's owner, which is wrong: dest's user_id
-        // has no claim to authorship of the file's content. D2 shared
-        // drives surface this most starkly (Alice moves Bob's file
-        // into Charlie's drive — `updated_by` must be Alice).
-        let row = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                Option<String>,
-                i64,
-                String,
-                i64,
-                i64,
-                Option<Uuid>,
-                Option<Uuid>,
+        // NFC-normalize the client-supplied name at the last touch — same
+        // reasoning as `save_file_with_blob_impl`. REST rename and every DAV
+        // MOVE funnel here.
+        let new_name = to.name.as_deref().map(normalize_storage_name);
+        let (changes_parent, new_parent) = match &to.parent {
+            ParentChange::Keep => (false, None),
+            ParentChange::To(None) => (true, None),
+            ParentChange::To(Some(parent_id)) => (
+                true,
+                Some(
+                    Uuid::parse_str(parent_id)
+                        .map_err(|_| DomainError::not_found("Folder", parent_id.as_str()))?,
+                ),
             ),
-        >(
-            r#"
-            WITH dest AS (
-                SELECT drive_id FROM storage.folders WHERE id = $1::uuid
+        };
+
+        // Parent and name change in ONE statement, after `displaced` left
+        // its spot in the same transaction. They used to be three separate
+        // commits (delete the target, move, rename): moving `x.txt` onto
+        // `b/y.txt` failed half-way whenever `b` had an `x.txt` of its own,
+        // and `y.txt` was already gone for good.
+        //
+        // §14: `updated_by = $3` (caller_id) — the caller mutated this row.
+        // The destination folder's owner has no claim to authorship of it
+        // (Alice moves Bob's file into Charlie's drive — `updated_by` must
+        // be Alice).
+        let (row, folder_path) = retry_on_deadlock("files.relocate", || async {
+            let mut tx = self.pool.begin().await?;
+            let mut new_drive_id = None;
+            if let Some(parent_id) = new_parent {
+                new_drive_id = displacement::lock_parent(&mut tx, parent_id).await?;
+                if new_drive_id.is_none() {
+                    return Ok(Placed::ParentGone(parent_id.to_string()));
+                }
+            }
+            if let Some(item) = displaced
+                && !displacement::set_aside(&mut tx, item, caller_id).await?
+            {
+                return Ok(Placed::SpotChanged);
+            }
+            let row = sqlx::query_as::<
+                _,
+                (
+                    Uuid,
+                    String,
+                    Option<Uuid>,
+                    i64,
+                    String,
+                    i64,
+                    i64,
+                    Option<Uuid>,
+                    Option<Uuid>,
+                ),
+            >(
+                r#"
+                UPDATE storage.files
+                   SET folder_id  = CASE WHEN $4 THEN $1 ELSE folder_id END,
+                       drive_id   = COALESCE($5, drive_id),
+                       name       = COALESCE($6, name),
+                       updated_at = NOW(),
+                       updated_by = $3
+                 WHERE id = $2::uuid AND NOT is_trashed
+                RETURNING id, name, folder_id, size, mime_type,
+                          EXTRACT(EPOCH FROM created_at)::bigint,
+                          -- NOT `updated_at`, even though this statement just
+                          -- bumped it. This slot is the entity's `modified_at`,
+                          -- which is the CONTENT clock — and a move or rename
+                          -- does not change the bytes. Returning the fresh
+                          -- `updated_at` would hand the caller a moved mtime
+                          -- and a moved ETag for untouched content: the
+                          -- precise regression §2 exists to kill.
+                          EXTRACT(EPOCH FROM content_modified_at)::bigint,
+                          created_by, updated_by
+                "#,
             )
-            UPDATE storage.files f
-               SET folder_id = $1::uuid,
-                   drive_id  = COALESCE((SELECT drive_id FROM dest), f.drive_id),
-                   updated_at = NOW(),
-                   updated_by = $3
-             WHERE f.id = $2::uuid AND NOT f.is_trashed
-            RETURNING f.id::text, f.name, f.folder_id::text, f.size, f.mime_type,
-                      EXTRACT(EPOCH FROM f.created_at)::bigint,
-                      EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
-                      f.created_by, f.updated_by
-            "#,
-        )
-        .bind(&target_folder_id)
-        .bind(file_id)
-        .bind(caller_id)
-        .fetch_optional(self.pool.as_ref())
+            .bind(new_parent)
+            .bind(file_id)
+            .bind(caller_id)
+            .bind(changes_parent)
+            .bind(new_drive_id)
+            .bind(&new_name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(Placed::SourceGone);
+            };
+            if let Some(item) = displaced
+                && !item.sits_at(row.2, &row.1)
+            {
+                return Ok(Placed::SpotChanged);
+            }
+            let folder_path = Self::lookup_folder_path(&mut tx, row.2).await?;
+            tx.commit().await?;
+            Ok(Placed::Done((row, folder_path)))
+        })
         .await
         .map_err(|e| {
-            // Translate the PG unique-violation (23505 on the
-            // `storage.files (folder_id, name)` constraint) to the
-            // semantic `AlreadyExists` DomainError. Mirrors the
-            // mapping `rename_file` already does — moving a file INTO
-            // a folder that already holds a file with the same name
-            // is semantically the same failure as renaming to that
-            // file's name, and must surface the same way so the SPA
-            // renders the friendly "An item with that name is already
-            // there" copy. Companion fix to `folder_db_repository.rs
-            // ::move_folder`; both were missing the 23505 translation
-            // while their rename siblings had it.
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.code().as_deref() == Some("23505")
-            {
+            // A taken name is the caller's problem (409 + `AlreadyExists`,
+            // which the SPA keys its friendly copy off), not an internal
+            // error.
+            if displacement::is_name_taken(&e) {
                 return DomainError::already_exists(
                     "File",
-                    "destination already contains a file with the same name".to_string(),
+                    match &new_name {
+                        Some(name) => format!("'{name}' already exists"),
+                        None => {
+                            "destination already contains a file with the same name".to_string()
+                        }
+                    },
                 );
             }
-            DomainError::internal_error("FileBlobWrite", format!("move: {e}"))
+            DomainError::internal_error("FileBlobWrite", format!("relocate: {e}"))
         })?
-        .ok_or_else(|| DomainError::not_found("File", file_id))?;
+        .into_result("File", file_id)?;
+        self.forget_deleted(displaced);
 
-        // ── `category_order` follows the NAME, not just the MIME ─────────
-        //
-        // `category_order_for(name, mime)` reads both, so renaming `notes`
-        // to `notes.rs` changes the category while the MIME stays put. The
-        // column is what the search type filter matches on — not
-        // `mime_type` — so a stale value makes the file invisible under its
-        // own category, silently and until something else rewrites it.
-        //
-        // Issued as a second statement rather than folded into the UPDATE
-        // above, because the new value needs `category_order_for` and that
-        // mapping lives in Rust: re-encoding it in SQL is exactly what
-        // `20260527000001_files_category_order.sql` warns against, and a
-        // third copy would drift. The statement above already RETURNS
-        // `mime_type`, so this costs no extra read, and
-        // `IS DISTINCT FROM` means the common rename — one that does not
-        // change the extension class — writes nothing at all.
-        //
-        // `updated_at` is deliberately NOT touched again here: the rename
-        // already bumped it, and a second bump would be a second ETag move
-        // for one user action.
-        let folder_path = self.lookup_folder_path(row.2.as_deref()).await?;
+        if new_name.is_some() {
+            self.refresh_category_order(row.0, &row.1, &row.4).await;
+        }
+
         Self::row_to_file(
-            row.0,
+            row.0.to_string(),
             row.1,
-            row.2,
+            row.2.map(|id| id.to_string()),
             folder_path,
             row.3,
             row.4,
@@ -1156,6 +1237,7 @@ impl FileWritePort for FileBlobWriteRepository {
         file_id: &str,
         target_folder_id: Option<String>,
         new_name: Option<&str>,
+        displaced: Option<&Displaced>,
         caller_id: Uuid,
     ) -> Result<File, DomainError> {
         // Two statements in one transaction: insert the new row (same
@@ -1183,7 +1265,10 @@ impl FileWritePort for FileBlobWriteRepository {
         // `dest_folder.user_id` which silently recorded the destination
         // folder's owner as the author when Adam copied a file into
         // Alice's folder.
-        let target_fid = target_folder_id.clone();
+        let target = target_folder_id
+            .as_deref()
+            .map(|id| Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id)))
+            .transpose()?;
         // NFC-normalize the destination name at the last touch before the
         // bind. `new_name = None` means "keep the source's stored name" —
         // that path is already normalized (either by an earlier write here
@@ -1204,15 +1289,42 @@ impl FileWritePort for FileBlobWriteRepository {
         // single-file and folder-tree copies from drifting; projecting the
         // columns in this INSERT would have left `copy_folder_tree` to
         // remember separately.
-        let row = retry_on_deadlock("files.copy", || async {
+        let (row, folder_path) = retry_on_deadlock("files.copy", || async {
             let mut tx = self.pool.begin().await?;
+            // Without a target the copy stays next to its source.
+            let parent_id = match target {
+                Some(id) => Some(id),
+                None => {
+                    sqlx::query_scalar::<_, Option<Uuid>>(
+                        "SELECT folder_id FROM storage.files
+                          WHERE id = $1::uuid AND NOT is_trashed",
+                    )
+                    .bind(file_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten()
+                }
+            };
+            let Some(parent_id) = parent_id else {
+                return Ok(Placed::SourceGone);
+            };
+            // The destination may be in another drive than the source; the
+            // copy belongs to the DESTINATION's.
+            let Some(drive_id) = displacement::lock_parent(&mut tx, parent_id).await? else {
+                return Ok(Placed::ParentGone(parent_id.to_string()));
+            };
+            if let Some(item) = displaced
+                && !displacement::set_aside(&mut tx, item, caller_id).await?
+            {
+                return Ok(Placed::SpotChanged);
+            }
 
             let row = sqlx::query_as::<
                 _,
                 (
                     String,
                     String,
-                    Option<String>,
+                    Option<Uuid>,
                     i64,
                     String,
                     i64,
@@ -1224,38 +1336,27 @@ impl FileWritePort for FileBlobWriteRepository {
             >(
                 r#"
                 WITH src AS (
-                    SELECT name, folder_id, blob_hash, size, mime_type, category_order
+                    SELECT name, blob_hash, size, mime_type, category_order
                       FROM storage.files
                      WHERE id = $1::uuid AND NOT is_trashed
-                ),
-                -- The destination folder may differ from the source's
-                -- folder (when $2 is set); derive drive_id from the
-                -- DESTINATION so cross-drive copies land in the right
-                -- drive. Post-D7: `user_id` no longer projected — the
-                -- column is not written on new rows.
-                dest_folder AS (
-                    SELECT id, drive_id
-                      FROM storage.folders
-                     WHERE id = COALESCE($2::uuid,
-                                         (SELECT folder_id FROM src))
                 ),
                 new_file AS (
                     INSERT INTO storage.files
                         (name, folder_id, drive_id, blob_hash, size,
                          mime_type, category_order, created_by, updated_by)
                     SELECT COALESCE($3::text, src.name),
-                           dest_folder.id,
-                           dest_folder.drive_id,
+                           $2,
+                           $5,
                            src.blob_hash,
                            src.size,
                            src.mime_type,
                            src.category_order,
                            $4,
                            $4
-                      FROM src, dest_folder
+                      FROM src
                     RETURNING id,
                               id::text AS id_text,
-                              name, folder_id::text, size, mime_type,
+                              name, folder_id, size, mime_type,
                               EXTRACT(EPOCH FROM created_at)::bigint AS created_at,
                               EXTRACT(EPOCH FROM content_modified_at)::bigint AS content_modified_at,
                               blob_hash,
@@ -1269,31 +1370,35 @@ impl FileWritePort for FileBlobWriteRepository {
                 "#,
             )
             .bind(file_id)
-            .bind(&target_fid)
+            .bind(parent_id)
             .bind(&rename_to)
             .bind(caller_id)
+            .bind(drive_id)
             .fetch_optional(&mut *tx)
             .await?;
 
-            if let Some(ref new_row) = row {
-                // `new_row.0` is the new file's id as text; PG casts it.
-                sqlx::query(
-                    "SELECT storage.copy_file_satellites(ARRAY[$1::uuid], ARRAY[$2::uuid])",
-                )
+            let Some(row) = row else {
+                return Ok(Placed::SourceGone);
+            };
+            if let Some(item) = displaced
+                && !item.sits_at(row.2, &row.1)
+            {
+                return Ok(Placed::SpotChanged);
+            }
+            // `row.0` is the new file's id as text; PG casts it.
+            sqlx::query("SELECT storage.copy_file_satellites(ARRAY[$1::uuid], ARRAY[$2::uuid])")
                 .bind(file_id)
-                .bind(&new_row.0)
+                .bind(&row.0)
                 .execute(&mut *tx)
                 .await?;
-            }
 
+            let folder_path = Self::lookup_folder_path(&mut tx, row.2).await?;
             tx.commit().await?;
-            Ok(row)
+            Ok(Placed::Done((row, folder_path)))
         })
         .await
         .map_err(|e| {
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.code().as_deref() == Some("23505")
-            {
+            if displacement::is_name_taken(&e) {
                 return DomainError::already_exists(
                     "File",
                     "a file with this name already exists in the target folder",
@@ -1301,7 +1406,8 @@ impl FileWritePort for FileBlobWriteRepository {
             }
             DomainError::internal_error("FileBlobWrite", format!("copy: {e}"))
         })?
-        .ok_or_else(|| DomainError::not_found("File", file_id))?;
+        .into_result("File", file_id)?;
+        self.forget_deleted(displaced);
 
         let blob_hash = &row.7;
 
@@ -1314,11 +1420,10 @@ impl FileWritePort for FileBlobWriteRepository {
             &blob_hash[..12]
         );
 
-        let folder_path = self.lookup_folder_path(row.2.as_deref()).await?;
         Self::row_to_file(
             row.0,
             row.1,
-            row.2,
+            row.2.map(|id| id.to_string()),
             folder_path,
             row.3,
             row.4,
@@ -1330,139 +1435,16 @@ impl FileWritePort for FileBlobWriteRepository {
         )
     }
 
-    async fn rename_file(
-        &self,
-        file_id: &str,
-        new_name: &str,
-        caller_id: Uuid,
-    ) -> Result<File, DomainError> {
-        // NFC-normalize the client-supplied name at the last touch — same
-        // reasoning as `save_file_with_blob_impl`. REST rename, WebDAV
-        // MOVE-with-rename, NC MOVE-with-rename all funnel here.
-        let new_name = normalize_storage_name(new_name);
-
-        // §14: `updated_by = $3` (caller_id), see move_file.
-        let row = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                Option<String>,
-                i64,
-                String,
-                i64,
-                i64,
-                Option<Uuid>,
-                Option<Uuid>,
-            ),
-        >(
-            r#"
-            UPDATE storage.files
-               SET name = $1, updated_at = NOW(), updated_by = $3
-             WHERE id = $2::uuid AND NOT is_trashed
-            RETURNING id::text, name, folder_id::text, size, mime_type,
-                      EXTRACT(EPOCH FROM created_at)::bigint,
-                      -- NOT `updated_at`, even though this statement just
-                      -- bumped it. This slot is the entity's `modified_at`,
-                      -- which is the CONTENT clock — and a rename changed
-                      -- the name, not the bytes. Returning the fresh
-                      -- `updated_at` would hand the caller a moved mtime and
-                      -- a moved ETag for untouched content: the precise
-                      -- regression §2 exists to kill.
-                      EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                      created_by, updated_by
-            "#,
-        )
-        .bind(&new_name)
-        .bind(file_id)
-        .bind(caller_id)
-        .fetch_optional(self.pool.as_ref())
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.code().as_deref() == Some("23505")
-            {
-                return DomainError::already_exists("File", format!("'{new_name}' already exists"));
-            }
-            DomainError::internal_error("FileBlobWrite", format!("rename: {e}"))
-        })?
-        .ok_or_else(|| DomainError::not_found("File", file_id))?;
-
-        // ── `category_order` follows the NAME, not just the MIME ─────────
-        //
-        // `category_order_for(name, mime)` reads both, so renaming `notes`
-        // to `notes.ini` changes the category (Text -> Config) while the
-        // MIME stays `text/plain`. The column is what the search type
-        // filter MATCHES on — not `mime_type` — so a stale value leaves
-        // the file sorting and filtering under its previous type,
-        // silently, until something else rewrites it.
-        //
-        // A second statement rather than folding it into the UPDATE above,
-        // because the new value needs `category_order_for` and that
-        // mapping lives in Rust: re-encoding it in SQL is what
-        // `20260527000001_files_category_order.sql` warns against, and a
-        // third copy would drift. The statement above already RETURNS
-        // `mime_type`, so this costs no extra read, and
-        // `IS DISTINCT FROM` means the common rename — one that does not
-        // change the extension class — writes nothing at all.
-        //
-        // `updated_at` is deliberately NOT touched again: the rename
-        // already bumped it, and a second bump would move the ETag twice
-        // for one user action.
-        let want_category = category_order_for(&row.1, &row.4);
-        if let Err(e) = sqlx::query(
-            "UPDATE storage.files
-                SET category_order = $2
-              WHERE id = $1::uuid AND category_order IS DISTINCT FROM $2",
-        )
-        .bind(file_id)
-        .bind(want_category)
-        .execute(self.pool.as_ref())
-        .await
-        {
-            // Best-effort: the rename has committed and is what the caller
-            // asked for. A stale category is a wrong search bucket, not
-            // lost data, and `content_rescan` recomputes it — so this is
-            // logged rather than failing the rename and leaving the user
-            // unable to rename a file at all.
-            tracing::warn!(
-                target: "oxicloud::files",
-                error = %e,
-                file_id = %file_id,
-                "rename committed but category_order was not refreshed; the \
-                 file may sort and filter under its previous type until \
-                 content_rescan runs"
-            );
-        }
-
-        let folder_path = self.lookup_folder_path(row.2.as_deref()).await?;
-        Self::row_to_file(
-            row.0,
-            row.1,
-            row.2,
-            folder_path,
-            row.3,
-            row.4,
-            row.5,
-            row.6,
-            String::new(),
-            row.7,
-            row.8,
-        )
-    }
-
     async fn delete_file(&self, id: &str) -> Result<(), DomainError> {
-        // The PG trigger `trg_files_decrement_blob_ref` automatically
-        // decrements storage.blobs.ref_count for the deleted row's blob_hash.
-        // Disk cleanup of orphaned blobs (ref_count = 0) is handled by
-        // garbage_collect().
-        let result = sqlx::query("DELETE FROM storage.files WHERE id = $1::uuid")
-            .bind(id)
-            .execute(self.pool.as_ref())
-            .await
-            .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("delete: {e}")))?;
+        let file_id = Uuid::parse_str(id).map_err(|_| DomainError::not_found("File", id))?;
+        let deleted = async {
+            let mut conn = self.pool.acquire().await?;
+            displacement::delete_file(&mut conn, file_id).await
+        }
+        .await
+        .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("delete: {e}")))?;
 
-        if result.rows_affected() == 0 {
+        if !deleted {
             return Err(DomainError::not_found("File", id));
         }
 
@@ -1618,25 +1600,15 @@ impl FileWritePort for FileBlobWriteRepository {
     // ── Trash operations ──
 
     async fn move_to_trash(&self, file_id: &str, caller_id: Uuid) -> Result<(), DomainError> {
-        // §14: `updated_by = $2` (caller_id), see move_file.
-        let result = sqlx::query(
-            r#"
-            UPDATE storage.files
-               SET is_trashed = TRUE,
-                   trashed_at = NOW(),
-                   original_folder_id = folder_id,
-                   updated_at = NOW(),
-                   updated_by = $2
-             WHERE id = $1::uuid AND NOT is_trashed
-            "#,
-        )
-        .bind(file_id)
-        .bind(caller_id)
-        .execute(self.pool.as_ref())
+        let id = Uuid::parse_str(file_id).map_err(|_| DomainError::not_found("File", file_id))?;
+        let trashed = async {
+            let mut conn = self.pool.acquire().await?;
+            displacement::trash_file(&mut conn, id, caller_id).await
+        }
         .await
         .map_err(|e| DomainError::internal_error("FileBlobWrite", format!("trash: {e}")))?;
 
-        if result.rows_affected() == 0 {
+        if !trashed {
             return Err(DomainError::not_found("File", file_id));
         }
         Ok(())
@@ -1729,6 +1701,8 @@ impl FileWritePort for FileBlobWriteRepository {
         source_folder_id: &str,
         target_parent_id: Option<String>,
         dest_name: Option<String>,
+        displaced: Option<&Displaced>,
+        caller_id: Uuid,
     ) -> Result<CopyFolderTreeResult, DomainError> {
         // NFC-normalize the caller-supplied rename before handing off to
         // the PG stored function. `dest_name = None` keeps the source's
@@ -1736,31 +1710,66 @@ impl FileWritePort for FileBlobWriteRepository {
         // pre-fix historical NFD deliberately preserved). Only WebDAV
         // COPY-a-folder-tree-with-rename passes a fresh client string.
         let dest_name = dest_name.map(normalize_storage_name_owned);
+        let target = target_parent_id
+            .as_deref()
+            .map(|id| Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id)))
+            .transpose()?;
 
-        let row = sqlx::query_as::<_, (String, i64, i64)>(
-            "SELECT new_root_id, folders_copied, files_copied \
-               FROM storage.copy_folder_tree($1::uuid, $2::uuid, $3)",
-        )
-        .bind(source_folder_id)
-        .bind(&target_parent_id)
-        .bind(&dest_name)
-        .fetch_one(self.pool.as_ref())
+        let row = retry_on_deadlock("folders.copy_tree", || async {
+            let mut tx = self.pool.begin().await?;
+            if let Some(parent_id) = target
+                && displacement::lock_parent(&mut tx, parent_id)
+                    .await?
+                    .is_none()
+            {
+                return Ok(Placed::ParentGone(parent_id.to_string()));
+            }
+            if let Some(item) = displaced
+                && !displacement::set_aside(&mut tx, item, caller_id).await?
+            {
+                return Ok(Placed::SpotChanged);
+            }
+            let row = sqlx::query_as::<_, (String, i64, i64)>(
+                "SELECT new_root_id, folders_copied, files_copied \
+                   FROM storage.copy_folder_tree($1::uuid, $2, $3)",
+            )
+            .bind(source_folder_id)
+            .bind(target)
+            .bind(&dest_name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if let Some(item) = displaced {
+                let (parent_id, name) = sqlx::query_as::<_, (Option<Uuid>, String)>(
+                    "SELECT parent_id, name FROM storage.folders WHERE id = $1::uuid",
+                )
+                .bind(&row.0)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !item.sits_at(parent_id, &name) {
+                    return Ok(Placed::SpotChanged);
+                }
+            }
+            tx.commit().await?;
+            Ok(Placed::Done(row))
+        })
         .await
         .map_err(|e| {
             // Map PG P0002 (no_data_found) to NotFound
-            if let sqlx::Error::Database(ref db_err) = e {
-                if db_err.code().as_deref() == Some("P0002") {
-                    return DomainError::not_found("Folder", source_folder_id);
-                }
-                if db_err.code().as_deref() == Some("23505") {
-                    return DomainError::already_exists(
-                        "Folder",
-                        "a folder with this name already exists in the target location",
-                    );
-                }
+            if let sqlx::Error::Database(ref db_err) = e
+                && db_err.code().as_deref() == Some("P0002")
+            {
+                return DomainError::not_found("Folder", source_folder_id);
+            }
+            if displacement::is_name_taken(&e) {
+                return DomainError::already_exists(
+                    "Folder",
+                    "a folder with this name already exists in the target location",
+                );
             }
             DomainError::internal_error("FileBlobWrite", format!("copy_folder_tree: {e}"))
-        })?;
+        })?
+        .into_result("Folder", source_folder_id)?;
+        self.forget_deleted(displaced);
 
         tracing::info!(
             "📂 TREE COPY: {} folders + {} files (root: {}, zero-copy via dedup)",
@@ -2254,6 +2263,7 @@ mod content_provenance_tests {
                 &source.to_string(),
                 None,
                 Some(&format!("{scope}copy.txt")),
+                None,
                 bob,
             )
             .await
@@ -2320,6 +2330,8 @@ mod content_provenance_tests {
                 &src_folder.to_string(),
                 Some(root.to_string()),
                 Some(format!("{scope}dst")),
+                None,
+                alice,
             )
             .await
             .expect("copy tree");

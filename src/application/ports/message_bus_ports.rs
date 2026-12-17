@@ -629,6 +629,28 @@ pub trait MessageBus: Send + Sync + 'static {
     /// subscriber is dropped or the impl kicks it out (e.g. for lagging
     /// too far behind).
     fn subscribe(&self, topic: &Topic) -> BusStream;
+
+    /// Announce a folder that was trashed, deleted or replaced, on BOTH the
+    /// parent's topic and the folder's own topic:
+    ///
+    ///   * Parent topic — viewers of the parent see the child disappear
+    ///     from their listing.
+    ///   * Deleted-folder topic — viewers INSIDE the folder are stranded on
+    ///     something that no longer exists. The same event on this topic
+    ///     lets the FE `onFolderDeleted` handler detect
+    ///     `data.folder_id === currentId` and navigate away with a toast
+    ///     (same UX as `onRevoked` surfaces for grant-revocation eviction).
+    ///     Otherwise the sub would silently stop receiving events and the
+    ///     tab would sit on a zombie view.
+    fn publish_folder_deleted(&self, folder_id: Uuid, parent_id: Uuid, actor: Uuid) {
+        let event = MessageBusEvent::FolderDeleted {
+            folder_id,
+            parent_id,
+            actor,
+        };
+        self.publish(&Topic::Folder(parent_id), event.clone());
+        self.publish(&Topic::Folder(folder_id), event);
+    }
 }
 
 /// Boxed stream returned by [`MessageBus::subscribe`]. Aliased so

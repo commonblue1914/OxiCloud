@@ -38,6 +38,7 @@ pub mod notification_application_service;
 pub mod ops_banner_service;
 pub mod owner_departure_service;
 pub mod people_service;
+pub mod placement_service;
 pub mod places_service;
 pub mod recent_service;
 pub mod recipient_notification_service;

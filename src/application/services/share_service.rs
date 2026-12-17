@@ -1662,19 +1662,22 @@ mod tests {
             unimplemented!()
         }
 
-        async fn rename_folder(
+        async fn relocate_folder(
             &self,
             _id: &str,
-            _new_name: String,
+            _to: &crate::domain::services::placement::Relocation,
+            _displaced: Option<&crate::domain::services::placement::Displaced>,
             _caller_id: Uuid,
         ) -> Result<crate::domain::entities::folder::Folder, DomainError> {
             unimplemented!()
         }
 
-        async fn move_folder(
+        async fn copy_folder_alone(
             &self,
-            _id: &str,
-            _new_parent_id: Option<&str>,
+            _source_id: &str,
+            _parent_id: &str,
+            _name: &str,
+            _displaced: &crate::domain::services::placement::Displaced,
             _caller_id: Uuid,
         ) -> Result<crate::domain::entities::folder::Folder, DomainError> {
             unimplemented!()

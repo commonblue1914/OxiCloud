@@ -21,6 +21,20 @@ pub(crate) fn decode_and_validate_path(encoded_path: &str) -> Result<String, &'s
         .map(|v| v.join("/"))
 }
 
+/// `a//b/` is `a/b`.
+///
+/// The folder lookup ignores empty segments, comparing two paths does not.
+/// So a MOVE of `/x/a` onto `/x//a` did not look like a move onto itself: it
+/// deleted `a` as the destination and then found nothing to move. A WebDAV
+/// lock on `x/a` was not found under `x//a` either. Every path goes through
+/// here once, where it becomes a path in a drive.
+pub(crate) fn without_empty_segments(path: &str) -> String {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Refuse a same-drive MOVE/COPY whose source and destination overlap
 /// (#906): to itself → 403 (RFC 4918 §9.8.5), into its own subtree or onto
 /// its own ancestor → 409. Must run before any `Overwrite: T` delete.
@@ -136,7 +150,15 @@ mod move_copy_overlap_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{collection_href_with_base, decode_and_validate_path};
+    use super::{collection_href_with_base, decode_and_validate_path, without_empty_segments};
+
+    #[test]
+    fn a_path_has_one_spelling() {
+        for spelling in ["x/a", "/x/a/", "x//a", "//x///a//"] {
+            assert_eq!(without_empty_segments(spelling), "x/a");
+        }
+        assert_eq!(without_empty_segments("//"), "");
+    }
 
     #[test]
     fn collection_alias_survives_subpath_and_member_requests() {
