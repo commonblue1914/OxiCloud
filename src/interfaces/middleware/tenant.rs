@@ -238,7 +238,7 @@ impl HttpBody for TenantScopedBody {
 /// request's tenant: it reads and writes only through row-level-security
 /// tables and the tenant-routed blob backend, and holds no process-wide
 /// cache keyed without the tenant. A surface NOT listed — CalDAV, CardDAV,
-/// WOPI, the message bus, search, dedup probes, batch/ZIP, instance
+/// WOPI, the message bus, dedup probes, batch/ZIP, instance
 /// settings — has at least one process-wide index, cache or credential
 /// type that is not tenant-aware yet, so it stays off until it is fixed
 /// and added here with a test.
@@ -272,7 +272,7 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
             "/ocs/v2.php/apps/notifications",
             "/ocs/v2.php/apps/recommendations",
             "/ocs/v2.php/apps/files_sharing",
-            // Answers an empty result: there is no search index here.
+            // Unified search: the same tenant-scoped search as `/api/search`.
             "/ocs/v2.php/search",
             "/index.php/204",
             "/index.php/login/v2",
@@ -382,6 +382,15 @@ pub fn multi_tenant_route_allowed(method: &Method, path: &str, tenant: TenantId)
     {
         return true;
     }
+    // Search (M3 phase A): names through row-level security, content through
+    // the index, whose every query is scoped to the request's tenant
+    // (`tantivy_content_index.rs`). Read only; the operator's cache flush
+    // lives under `/api/admin`, the platform tenant's.
+    if (method == Method::GET || method == Method::HEAD)
+        && (path == "/api/search" || path == "/api/search/suggest")
+    {
+        return true;
+    }
     false
 }
 
@@ -406,6 +415,10 @@ mod tests {
             "/api/users/123",
         ] {
             assert!(multi_tenant_route_allowed(&Method::POST, p, other()), "{p}");
+        }
+        // Search is read only (M3 phase A).
+        for p in ["/api/search", "/api/search/suggest", "/api/search/"] {
+            assert!(multi_tenant_route_allowed(&Method::GET, p, other()), "{p}");
         }
         assert!(multi_tenant_route_allowed(
             &Method::GET,
@@ -440,7 +453,10 @@ mod tests {
             (Method::PUT, "/webdavious/x"),
             (Method::GET, "/remote.php/dav/filesystem/u"),
             (Method::POST, "/wopi/files/1/contents"),
-            (Method::GET, "/api/search"),
+            // Search is GET only, and nothing else lives under it here.
+            (Method::POST, "/api/search"),
+            (Method::DELETE, "/api/search/cache"),
+            (Method::GET, "/api/search/added-later"),
             (Method::GET, "/api/dedup/check/abc"),
             (Method::GET, "/api/files/by-hash/abc"),
             (Method::GET, "/api/batch/download"),

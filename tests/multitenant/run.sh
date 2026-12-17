@@ -402,6 +402,24 @@ test "$(cat "$WORK/storage/.tenants/$TENANT_B/.uploads/nextcloud/owner/mt-live/1
 grep -Eq 'upload.session_expired.*mt-left' "$WORK/server.log" || { echo "missing audit line: upload.session_expired"; exit 1; }
 echo "   ok: the job removed A's chunks and nothing of B's"
 
+echo "── 80 search per tenant (M3 phase A)"
+hurl --test "${VARS[@]}" 80_search.hurl
+TWIN_HASH=$(b3sum --no-names "$HERE/fixtures/search-twin.txt")
+# The identical content was extracted once per tenant, each row its own.
+db_sql -c "SELECT string_agg(t.slug || ':' || e.status, ',' ORDER BY t.slug)
+             FROM storage.blob_extracted_text e JOIN auth.tenants t ON t.id = e.tenant_id
+            WHERE e.blob_hash = '$TWIN_HASH'" | grep -qx 'tenant-a:ok,tenant-b:ok'
+# Both tenants' queues were drained by the worker (inside their scopes).
+db_sql -c "SELECT count(*) FROM storage.search_index_dirty
+            WHERE tenant_id IN ('$TENANT_A', '$TENANT_B')" | grep -qx 0
+# The on-disk index is the tenant-aware schema.
+test "$(cat "$WORK/storage/.search-index/oxicloud-index.version")" = 3
+for needle in 'content search outside a tenant scope' 'Content-index drain failed' \
+              'Content-index drain: listing tenants failed'; do
+  if grep -q "$needle" "$WORK/server.log"; then echo "server log: $needle"; exit 1; fi
+done
+echo "   ok: each tenant found only its own files; text cached per tenant"
+
 echo "── server log: no panics, no blob access without a tenant"
 # (`! grep` would never fail the script: `set -e` ignores a negated command.)
 if grep -E "panicked|blob_access_without_tenant" "$WORK/server.log"; then exit 1; fi

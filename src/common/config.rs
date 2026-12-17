@@ -3759,7 +3759,8 @@ pub struct ContentSearchConfig {
     /// Env: `OXICLOUD_CONTENT_INDEX_FLUSH_MS`.
     pub flush_interval_ms: u64,
     /// Files larger than this are indexed by NAME only (no text extraction).
-    /// Default: 32 MiB. Env: `OXICLOUD_CONTENT_INDEX_MAX_FILE_BYTES`.
+    /// Default: 20 MiB, OpenCloud's `SEARCH_CONTENT_EXTRACTION_SIZE_LIMIT`
+    /// (it was 32 MiB before M3). Env: `OXICLOUD_CONTENT_INDEX_MAX_FILE_BYTES`.
     pub max_extract_file_bytes: u64,
     /// Hard cap on extracted text per blob fed to the index. Default: 1 MiB.
     /// Env: `OXICLOUD_CONTENT_INDEX_MAX_TEXT_BYTES`.
@@ -3772,7 +3773,7 @@ impl Default for ContentSearchConfig {
             enabled: true,
             index_dir: None,
             flush_interval_ms: 1500,
-            max_extract_file_bytes: 32 * 1024 * 1024,
+            max_extract_file_bytes: 20 * 1024 * 1024,
             max_text_bytes: 1024 * 1024,
         }
     }
@@ -5975,7 +5976,6 @@ impl AppConfig {
                 }
             };
         }
-        off!(f.enable_search, "search");
         off!(f.enable_music, "music");
         off!(f.enable_photos, "photos");
         off!(f.enable_places, "places");
@@ -6110,7 +6110,8 @@ mod tests {
 
     /// M2 phase E: the file sync surfaces are the operator's choice in
     /// multi-tenant mode; the ones that still keep an index or a worker
-    /// without a tenant stay off whatever the operator set.
+    /// without a tenant stay off whatever the operator set. M3 phase A
+    /// moved search to the first group.
     #[test]
     fn multi_tenant_mode_keeps_file_sync_and_forces_the_rest_off() {
         let mut config = AppConfig::default();
@@ -6130,7 +6131,9 @@ mod tests {
         assert!(!config.features.enable_caldav);
         assert!(!config.features.enable_carddav);
         assert!(!config.features.enable_calendars);
-        assert!(!config.features.enable_search);
+        // M3 phase A: search keeps a tenant on every index document and
+        // drains its queue per tenant, so it stays the operator's choice.
+        assert!(config.features.enable_search);
         assert!(!config.wopi.enabled);
     }
 
