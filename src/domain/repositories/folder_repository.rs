@@ -12,6 +12,7 @@ use crate::common::errors::DomainError;
 use crate::domain::entities::folder::Folder;
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::domain::services::path_service::StoragePath;
+use crate::domain::services::placement::{Displaced, Relocation};
 use uuid::Uuid;
 
 // NOTE on `caller_role` for the two listing methods below:
@@ -137,26 +138,34 @@ pub trait FolderRepository: Send + Sync + 'static {
             .collect())
     }
 
-    /// Renames a folder. `caller_id` is stamped into `updated_by`
-    /// alongside the `updated_at = NOW()` bump (§14 provenance).
-    async fn rename_folder(
+    /// Moves a folder to another parent, renames it, or both, as one
+    /// change. `caller_id` is stamped into `updated_by` alongside the
+    /// `updated_at = NOW()` bump (§14 provenance).
+    ///
+    /// `displaced` gives up its spot in the same transaction: either the
+    /// folder sits where it was, or nothing changed at all. Without it a
+    /// taken name is `AlreadyExists`. A folder never goes into itself or
+    /// one of its own subfolders.
+    async fn relocate_folder(
         &self,
         id: &str,
-        new_name: String,
+        to: &Relocation,
+        displaced: Option<&Displaced>,
         caller_id: Uuid,
     ) -> Result<Folder, DomainError>;
 
-    /// Moves a folder to another parent. `caller_id` is stamped into
-    /// `updated_by` alongside the `updated_at = NOW()` bump
-    /// (§14 provenance).
-    async fn move_folder(
+    /// Creates an empty copy of a folder, without what is in it, on the spot
+    /// of `displaced`, which goes away in the same transaction.
+    async fn copy_folder_alone(
         &self,
-        id: &str,
-        new_parent_id: Option<&str>,
+        source_id: &str,
+        parent_id: &str,
+        name: &str,
+        displaced: &Displaced,
         caller_id: Uuid,
     ) -> Result<Folder, DomainError>;
 
-    /// Deletes a folder
+    /// Deletes a folder and everything in it, all or nothing.
     async fn delete_folder(&self, id: &str) -> Result<(), DomainError>;
 
     /// Checks if a folder exists at the given path within a drive.

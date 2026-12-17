@@ -522,6 +522,109 @@ tenant to another, and these, all fixed here:
 - **WOPI `PutFile` reports a full quota as 500**, and the REST trash
   answers success for an id that is not there.
 
+## Phase E follow-up: a failed MOVE lost the file it was to replace
+
+On `333933d1` (fork `main`, phases A to E). Not a regression of this fork:
+the code came with upstream. Design:
+[Replace Flow](../architecture/file-system-safety.md#replace-flow-move-and-copy-onto-an-existing-item).
+
+**The bug.** `MOVE x.txt` over `b/y.txt`, while `b` has an `x.txt` of its
+own, answered 409 and `y.txt` was gone: for good at `/webdav`, in the trash
+at `/remote.php/dav`.
+
+**The cause.** Replacing the destination, moving and renaming were three
+commits in the handlers, the destination first. The item went to the new
+folder under its old name, collided there with a file that had nothing to do
+with the request, and the destination had already been deleted.
+
+### Where it was, and what it does now
+
+| Door | Before | Now |
+|---|---|---|
+| `/webdav` and `/webdav/@drive`, MOVE | the case above: destination gone for good, file or folder; a successful overwrite deleted it for good too | nothing lost; what is replaced is in the trash |
+| the same, COPY | destination deleted before permissions, quota and parent were checked | one transaction, as MOVE |
+| `/remote.php/dav`, MOVE | a file went to the trash, a folder was gone for good; missing parent 404 | in the trash; 409 |
+| `/webdav`, MOVE or COPY of a file onto its own path written with `//` | the file was deleted for good | 403, nothing changes |
+| Nextcloud, MOVE onto the own path written with `//` | a folder was deleted for good, a file went to the trash | 403, nothing changes |
+| WebDAV, onto the top folder of another drive | 204, and that whole drive was destroyed | 403 |
+| WebDAV, between an external mount and the regular storage | refused, after the destination had been removed | 405, both kept |
+| External mounts: REST rename, move, batch move onto a taken name | 200, the other file silently overwritten (mounts have no trash) | 409 |
+| External mounts: DAV MOVE to a new name | overwrote a file with the old name in the target folder | 201, nothing else touched |
+| REST move of a folder into its own grandchild | 200, the subtree gone from every listing and path, and reachable by its id only | 400 |
+| Every door: a file moved or copied into a folder that is going to the trash at that moment | could end up live in a trashed folder, visible nowhere, and be deleted with it | goes to the trash with it, or 404 / 409 and nothing changes |
+| Every door: the server loses its database connection right after the commit | move reported as failed although it had happened | nothing that can fail runs after the commit |
+| REST and batch move, rename and copy in the regular storage | 409, nothing lost | same |
+
+`Overwrite: f` in lower case was taken for `T` at `/webdav`. It is a 412 now.
+
+### Decisions
+
+- **One service for every door** (`placement_service.rs`), one set of
+  statements (`displacement.rs`), one handler function for WebDAV
+  (`dav_transfer.rs`). Rejected: swapping the order in each handler. It
+  still leaves steps between which a process can die.
+- **Move and rename is one change.** Rejected: a temporary name, which a
+  crash would leave behind and a sync client would see.
+- **The replaced item goes to the trash** at every door. Nobody sees an
+  overwrite coming the way they see a DELETE.
+- **`Delete` on the replaced item is still needed**, as before: an Editor
+  cannot overwrite by MOVE.
+- **In a mount, the file system refuses the taken name** (`renameat2` with
+  `RENAME_NOREPLACE`; looks first where the file system lacks it). With a
+  folder involved, old and new trade places (`RENAME_EXCHANGE`). It runs as
+  one blocking task: between two awaits, a client that hangs up would stop it
+  half-way.
+- **`a//b` is `a/b`** before anything compares two WebDAV paths. The lookup
+  ignores the empty segment, the overlap check and the lock check did not:
+  moving a file onto `x//a` deleted `x/a` first and then found nothing to
+  move, and a lock on `x/a` did not hold for `x//a`.
+- **Two locks against the race with the trash**: a move or copy locks the
+  folder it goes into, trashing or deleting a folder locks every folder below
+  it first. Rejected: a check after the fact, which has the same gap.
+
+### Evidence
+
+| Requirement | Evidence |
+|---|---|
+| The reported case, files and folders, on three WebDAV doors, byte for byte; 201, 204, 409, 412; trash and versions; drive top folder | `tests/api/move_replace_regression.hurl` |
+| External mounts | `tests/api/external_mounts_replace.hurl`; unit tests in `local_fs_mount_provider.rs` |
+| A failure in the middle puts everything back (taken name, vanished source or parent, failing statement, two moves at once, a folder trashed meanwhile) | `replacement_tests` in `displacement.rs`; taking the transaction, the locks or the source check out makes the tests for it fail |
+| A mount replace is not cut off by a dropped request | `a_dropped_request_does_not_stop_half_way` in `local_fs_mount_provider.rs` |
+
+### Regression run (2026-12-16, NexusNode01, Docker Desktop + WSL)
+
+| Suite | Result | Phase E |
+|---|---|---|
+| `just check` (fmt, clippy `-D warnings`) | clean | clean |
+| `just test` (unit) | 1,800 passed, 3 ignored | 1,791 passed |
+| `just test-integration` | lib 1,965 passed, 3 ignored; `multi_tenant_db_isolation` passed | lib 1,945 passed |
+| `just api-test` (`WOPI_MOCK_PORT=19100`) | 173 of 173 files, 4,491 requests; every later phase passed; storage cleanup: every consistency job clean; litmus not installed, skipped | 171 files, 4,248 requests |
+| `tests/multitenant/run.sh` | PASS: 15 Hurl runs, 480 requests, every DB, disk and log check | PASS, 480 requests |
+
+No frontend file changed, so its suites were not run. Nor were the real
+WebDAV clients (litmus, rclone, nextcloudcmd).
+
+### Left
+
+- **`DELETE` at `/webdav` is permanent**, with the trash switched on too.
+  The user guide said otherwise and is corrected; the Nextcloud door and
+  REST use the trash. Left for a decision, because clients that clean up
+  after themselves would start to fill the trash.
+- **A REST delete whose move to the trash fails deletes the file for good**
+  (`delete_and_cleanup_with_perms` falls back to it). It should answer an
+  error.
+- **Deleting the top folder of a shared drive** takes the whole drive with
+  it. Over `/webdav/@drive/<drive>/` it is gone for good; over REST the
+  folder goes to the trash while the drive stays listed. Only an Owner of
+  the drive can do it, but `DELETE /api/drives/{id}` refuses a drive that is
+  not empty, and these two doors should as well.
+- **An upload into a folder that is going to the trash at that moment** can
+  still end up live inside it: the INSERT of an upload does not lock the
+  folder or check that it is not in the trash. `lock_parent` in
+  `displacement.rs` would close it, at the price of a statement per upload.
+- **On the Nextcloud door a MOVE still ignores WebDAV locks**, see the
+  phase E follow-ups.
+
 ## Phase D results
 
 Built on `29f39c35` (fork `main`, phases A to C).

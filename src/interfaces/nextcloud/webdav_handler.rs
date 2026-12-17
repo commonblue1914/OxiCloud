@@ -28,6 +28,7 @@ use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::ResourceRef;
+use crate::interfaces::api::handlers::dav_transfer::{self, DavSpot, Transfer};
 use crate::interfaces::api::handlers::webdav_handler::{
     PROPFIND_BATCH_SIZE, cas_write_patch, dead_props_for, enforce_native_lock, file_dead_props,
     files_dead_props_map, folder_dead_props, folders_dead_props_map, if_match_precondition_fails,
@@ -73,7 +74,7 @@ const HEADER_DAV: HeaderName = HeaderName::from_static("dav");
 /// by D0, the original sibling-root folder name for secondary drives).
 /// Replaces the pre-D0 hardcoded `"My Folder - {username}/"` prefix.
 pub fn nc_to_internal_path(chroot: &FolderDto, subpath: &str) -> Result<String, AppError> {
-    let subpath = subpath.trim_matches('/');
+    let subpath = crate::interfaces::api::handlers::dav_paths::without_empty_segments(subpath);
     // `chroot.path` comes from `Folder::path_string()` /
     // `StoragePath::to_string()`, which prepends a leading `/` (e.g.
     // `"/Personal"`) — trim it so the result matches the leading-
@@ -1483,18 +1484,7 @@ async fn handle_move(
         .ok_or_else(|| AppError::bad_request("Missing Destination header"))?
         .to_string();
 
-    // RFC 4918 §9.9.3: the `Overwrite` header has the default value `T`.
-    // `F` MUST cause the request to fail with 412 when the destination
-    // already exists; `T` (or absent) MUST replace the destination as if
-    // it didn't exist (the response then drops from 201 Created to 204
-    // No Content per §9.9.4 because the URI's resource was replaced
-    // rather than newly created).
-    let overwrite_forbidden = req
-        .headers()
-        .get("overwrite")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.trim().eq_ignore_ascii_case("F"))
-        .unwrap_or(false);
+    let overwrite = dav_transfer::overwrite_allowed(req.headers());
 
     // Parse destination path: extract subpath after /remote.php/dav/files/{user}/
     // — the URL user-segment carries the drive marker on multi-drive
@@ -1505,242 +1495,51 @@ async fn handle_move(
         .ok_or_else(|| AppError::bad_request("Invalid Destination URL"))?;
 
     let src_internal = nc_to_internal_path(chroot, subpath)?;
-    let folder_service = &state.applications.folder_service;
-    let file_service = &state.applications.file_retrieval_service;
-    let file_mgmt = &state.applications.file_management_service;
+    let dest_internal = nc_to_internal_path(chroot, &dest_subpath)?;
 
-    // ── Destination-collision precondition (RFC 4918 §9.9.4) ──────────
-    // Single-query probe via the shared resolver — the destination is
-    // either a file, a folder, or absent. `dest_existed_before`
-    // becomes the 204-vs-201 selector at response time. Post-D7 the
-    // resolver is drive-scoped; on the overwrite path we
-    // `authz.require(Read, …)` explicitly and the downstream delete
-    // enforces `Permission::Delete`.
-    let dest_internal_precheck = nc_to_internal_path(chroot, &dest_subpath)?;
-
-    // #906: overlap + source checks BEFORE the Overwrite delete below.
-    // Path-only overlap is enough here: source and destination share one chroot.
+    // #906. Path-only overlap is enough here: source and destination share
+    // one chroot.
     if let Some(err) = crate::interfaces::api::handlers::dav_paths::move_copy_overlap_error(
         &src_internal,
-        &dest_internal_precheck,
+        &dest_internal,
     ) {
         return Err(err);
     }
-    if nc_resolve_or_fallback(&state, &src_internal, chroot.drive_id)
-        .await
-        .is_none()
-    {
-        return Err(AppError::not_found("Resource not found"));
-    }
 
-    let dest_existing =
-        nc_resolve_or_fallback(&state, &dest_internal_precheck, chroot.drive_id).await;
-    let dest_existed_before = dest_existing.is_some();
+    let moved = dav_transfer::transfer(
+        &state,
+        user.id,
+        Transfer::Move,
+        DavSpot {
+            drive_id: chroot.drive_id,
+            path: &src_internal,
+        },
+        DavSpot {
+            drive_id: chroot.drive_id,
+            path: &dest_internal,
+        },
+        overwrite,
+    )
+    .await?;
 
-    if let Some(existing) = dest_existing {
-        if overwrite_forbidden {
-            return Ok(Response::builder()
-                .status(StatusCode::PRECONDITION_FAILED)
-                .body(Body::empty())
-                .unwrap());
-        }
-        // Overwrite: T (or absent) → delete the existing destination first,
-        // then proceed with the move. Trashing is fine: per RFC the source
-        // resource appears at the destination URI; what happens to the
-        // overwritten one is up to the server.
-        //
-        // AuthZ audit #9 (2026-07-12): route the `_with_perms` delete
-        // errors through `AppError::from` so authz denials surface as 404
-        // (anti-enum) instead of `map_err → internal_error` 500. Also
-        // preserves `QuotaExceeded → 507`, `AlreadyExists → 409`,
-        // `InvalidInput → 400`.
-        match existing {
-            ResolvedResource::File(existing_file) => {
-                let file_uuid = Uuid::parse_str(&existing_file.id).map_err(|_| {
-                    AppError::internal_error("Failed to overwrite destination file")
-                })?;
-                state
-                    .authorization
-                    .require(
-                        Subject::User(user.id),
-                        Permission::Read,
-                        Resource::File(file_uuid),
-                    )
-                    .await?;
-                file_mgmt
-                    .delete_and_cleanup_with_perms(&existing_file.id, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-            ResolvedResource::Folder(existing_folder) => {
-                let folder_uuid = Uuid::parse_str(&existing_folder.id).map_err(|_| {
-                    AppError::internal_error("Failed to overwrite destination folder")
-                })?;
-                state
-                    .authorization
-                    .require(
-                        Subject::User(user.id),
-                        Permission::Read,
-                        Resource::Folder(folder_uuid),
-                    )
-                    .await?;
-                folder_service
-                    .delete_folder_with_perms(&existing_folder.id, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-        }
-    }
-
-    let final_status = if dest_existed_before {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::CREATED
-    };
-
-    // Try as file first.
-    if let Ok(file) = file_service
-        .get_file_by_path(&src_internal, chroot.drive_id)
-        .await
-    {
-        let (dest_parent_sub, dest_name) = match dest_subpath.rsplit_once('/') {
-            Some((parent, name)) => (parent, name),
-            None => ("", dest_subpath.as_str()),
-        };
-        let dest_parent_internal = nc_to_internal_path(chroot, dest_parent_sub)?;
-
-        // Rename if only the name changes (same parent).
-        let src_parent_sub = match subpath.rsplit_once('/') {
-            Some((parent, _)) => parent,
-            None => "",
-        };
-
-        // AuthZ audit #9 (2026-07-12): route `_with_perms` errors
-        // through `AppError::from` so authz denials surface as 404
-        // (anti-enum) instead of `map_err → internal_error` 500.
-        if src_parent_sub == dest_parent_sub {
-            // Same parent → rename.
-            file_mgmt
-                .rename_file_with_perms(&file.id, user.id, dest_name)
-                .await
-                .map_err(AppError::from)?;
-        } else {
-            // Different parent → move.
-            let dest_parent = folder_service
-                .get_folder_by_path(&dest_parent_internal, chroot.drive_id)
-                .await
-                .map_err(|_| AppError::not_found("Destination folder not found"))?;
-
-            file_mgmt
-                .move_file_with_perms(&file.id, user.id, Some(dest_parent.id.clone()))
-                .await
-                .map_err(AppError::from)?;
-
-            // If the filename changed too, rename after move.
-            if file.name != dest_name {
-                file_mgmt
-                    .rename_file_with_perms(&file.id, user.id, dest_name)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-        }
-
-        // Return ETag and OC-ETag so Nextcloud clients can track the moved file.
-        // Take POC's chroot-based path resolution; keep HEAD's
-        // final_status (201 vs 204 depending on whether the destination
-        // existed — RFC 4918 §9.9.4 distinguishes create vs overwrite).
-        let dest_internal = nc_to_internal_path(chroot, &dest_subpath)?;
-        let mut builder = Response::builder().status(final_status);
-        if let Ok(moved) = file_service
+    // Return ETag and OC-ETag so Nextcloud clients can track the moved file.
+    let mut builder = Response::builder().status(moved.status());
+    if moved.is_file
+        && let Ok(file) = state
+            .applications
+            .file_retrieval_service
             .get_file_by_path(&dest_internal, chroot.drive_id)
             .await
-        {
-            // Route through `FileDto::etag` so the MOVE response
-            // matches what a subsequent PROPFIND on the destination
-            // will return — `moved.id` (UUID) would differ from the
-            // blob hash and trigger NC's "remote changed" detection.
-            builder = builder
-                .header(header::ETAG, format!("\"{}\"", moved.etag))
-                .header("oc-etag", format!("\"{}\"", moved.etag));
-        }
-
-        return Ok(builder.body(Body::empty()).unwrap());
-    }
-
-    // Try as folder.
-    if let Ok(folder) = folder_service
-        .get_folder_by_path(&src_internal, chroot.drive_id)
-        .await
     {
-        let (dest_parent_sub, dest_name) = match dest_subpath.rsplit_once('/') {
-            Some((parent, name)) => (parent, name),
-            None => ("", dest_subpath.as_str()),
-        };
-        let dest_parent_internal = nc_to_internal_path(chroot, dest_parent_sub)?;
-
-        let src_parent_sub = match subpath.rsplit_once('/') {
-            Some((parent, _)) => parent,
-            None => "",
-        };
-
-        // AuthZ audit #9 (2026-07-12): route `_with_perms` errors
-        // through `AppError::from` so authz denials surface as 404
-        // (anti-enum) instead of `map_err → internal_error` 500.
-        if src_parent_sub == dest_parent_sub {
-            // Same parent → rename.
-            use crate::application::dtos::folder_dto::RenameFolderDto;
-            folder_service
-                .rename_folder_with_perms(
-                    &folder.id,
-                    RenameFolderDto {
-                        name: dest_name.to_string(),
-                    },
-                    user.id,
-                )
-                .await
-                .map_err(AppError::from)?;
-        } else {
-            // Different parent → move.
-            let dest_parent = folder_service
-                .get_folder_by_path(&dest_parent_internal, chroot.drive_id)
-                .await
-                .map_err(|_| AppError::not_found("Destination parent not found"))?;
-
-            use crate::application::dtos::folder_dto::MoveFolderDto;
-            folder_service
-                .move_folder_with_perms(
-                    &folder.id,
-                    MoveFolderDto {
-                        parent_id: Some(dest_parent.id.clone()),
-                    },
-                    user.id,
-                )
-                .await
-                .map_err(AppError::from)?;
-
-            // If the name changed too, rename.
-            if folder.name != dest_name {
-                use crate::application::dtos::folder_dto::RenameFolderDto;
-                folder_service
-                    .rename_folder_with_perms(
-                        &folder.id,
-                        RenameFolderDto {
-                            name: dest_name.to_string(),
-                        },
-                        user.id,
-                    )
-                    .await
-                    .map_err(AppError::from)?;
-            }
-        }
-
-        return Ok(Response::builder()
-            .status(final_status)
-            .body(Body::empty())
-            .unwrap());
+        // Route through `FileDto::etag` so the MOVE response
+        // matches what a subsequent PROPFIND on the destination
+        // will return — `file.id` (UUID) would differ from the
+        // blob hash and trigger NC's "remote changed" detection.
+        builder = builder
+            .header(header::ETAG, format!("\"{}\"", file.etag))
+            .header("oc-etag", format!("\"{}\"", file.etag));
     }
-
-    Err(AppError::not_found("Source resource not found"))
+    Ok(builder.body(Body::empty()).unwrap())
 }
 
 /// Extract the subpath from a Destination header URL.

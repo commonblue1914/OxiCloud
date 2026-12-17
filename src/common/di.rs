@@ -1076,6 +1076,13 @@ impl AppServiceFactory {
             )
         });
 
+        let placement_service = Arc::new(
+            crate::application::services::placement_service::PlacementService::new(
+                file_management_service.clone(),
+                folder_service.clone(),
+            ),
+        );
+
         tracing::info!("Application services initialized");
 
         ApplicationServices {
@@ -1088,6 +1095,7 @@ impl AppServiceFactory {
             resumable_upload_service: Some(resumable_upload_service),
             delta_upload_service,
             file_retrieval_service,
+            placement_service,
             file_management_service,
             external_upload_service,
             file_use_case_factory,
@@ -4525,6 +4533,8 @@ pub struct ApplicationServices {
         Arc<crate::application::services::delta_upload_service::DeltaUploadService>,
     pub file_retrieval_service: Arc<FileRetrievalService>,
     pub file_management_service: Arc<FileManagementService>,
+    /// Moving or copying onto an exact spot, replacing what is there.
+    pub placement_service: Arc<crate::application::services::placement_service::PlacementService>,
     /// Streams uploads straight to an external mount provider (bypasses the CAS).
     pub external_upload_service:
         Arc<crate::application::services::external_upload_service::ExternalUploadService>,

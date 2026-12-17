@@ -10,10 +10,11 @@
 
 use crate::domain::services::authorization::Subject;
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use super::displacement::{self, Placed};
 use super::name_conflict_pg::elect_and_insert_in_tx;
 use super::transaction_utils::retry_on_deadlock;
 use crate::application::dtos::folder_dto::{
@@ -24,7 +25,10 @@ use crate::domain::entities::folder::Folder;
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::ResourceKind;
 use crate::domain::services::name_conflict::{ConflictPolicy, NameKind};
-use crate::domain::services::path_service::{StoragePath, normalize_storage_name_owned};
+use crate::domain::services::path_service::{
+    StoragePath, normalize_storage_name, normalize_storage_name_owned,
+};
+use crate::domain::services::placement::{Displaced, ParentChange, Relocation};
 
 /// Type alias for folder metadata rows from SQL queries.
 /// Tuple order: id, name, path, parent_id, drive_id, created_at,
@@ -511,6 +515,40 @@ impl FolderDbRepository {
     }
 }
 
+/// The one INSERT behind every way to create a folder.
+///
+/// Post-D7: no `user_id` in the column list — it is nullable and new rows
+/// leave it NULL. `created_by` / `updated_by` carry §14 provenance (both bind
+/// to the caller: with shared drives an Editor creates folders in a folder
+/// somebody else owns). RETURNING surfaces them so the built entity carries
+/// fresh values without a re-read.
+async fn insert_folder(
+    conn: &mut PgConnection,
+    name: &str,
+    parent_id: Uuid,
+    drive_id: Uuid,
+    caller_id: Uuid,
+) -> Result<FolderRow, sqlx::Error> {
+    sqlx::query_as::<_, FolderRow>(
+        r#"
+        INSERT INTO storage.folders
+            (name, parent_id, drive_id, created_by, updated_by)
+        VALUES ($1, $2, $3, $4, $4)
+        RETURNING id, name, path, parent_id, drive_id,
+                  EXTRACT(EPOCH FROM created_at)::bigint,
+                  EXTRACT(EPOCH FROM content_modified_at)::bigint,
+                  EXTRACT(EPOCH FROM tree_modified_at)::bigint,
+                  created_by, updated_by
+        "#,
+    )
+    .bind(name)
+    .bind(parent_id)
+    .bind(drive_id)
+    .bind(caller_id)
+    .fetch_one(conn)
+    .await
+}
+
 impl FolderRepository for FolderDbRepository {
     async fn create_folder(
         &self,
@@ -543,15 +581,19 @@ impl FolderRepository for FolderDbRepository {
         // legacy `user_id` column is no longer written to on new rows
         // (migration `20260902000000_files_folders_user_id_nullable.sql`);
         // provenance flows through `created_by` / `updated_by` (§14).
-        let drive_id: Uuid = if let Some(ref pid) = parent_id {
-            sqlx::query_scalar::<_, Uuid>(
-                "SELECT drive_id FROM storage.folders WHERE id = $1::uuid",
-            )
-            .bind(pid)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(|e| DomainError::internal_error("FolderDb", format!("parent lookup: {e}")))?
-            .ok_or_else(|| DomainError::not_found("Folder", pid))?
+        let (parent_uuid, drive_id) = if let Some(ref pid) = parent_id {
+            let parent_uuid =
+                Uuid::parse_str(pid).map_err(|_| DomainError::not_found("Folder", pid.as_str()))?;
+            let drive_id =
+                sqlx::query_scalar::<_, Uuid>("SELECT drive_id FROM storage.folders WHERE id = $1")
+                    .bind(parent_uuid)
+                    .fetch_optional(self.pool())
+                    .await
+                    .map_err(|e| {
+                        DomainError::internal_error("FolderDb", format!("parent lookup: {e}"))
+                    })?
+                    .ok_or_else(|| DomainError::not_found("Folder", pid))?;
+            (parent_uuid, drive_id)
         } else {
             return Err(DomainError::internal_error(
                 "FolderDb",
@@ -562,64 +604,83 @@ impl FolderRepository for FolderDbRepository {
             ));
         };
 
-        // Post-D7: no `user_id` in the INSERT column list — the column
-        // is nullable and copied rows / new rows leave it NULL.
-        // `created_by` / `updated_by` carry §14 provenance (both bind to
-        // the caller — pre-D2 that's silently the parent's owner too,
-        // but the distinction matters once shared drives let an Editor
-        // mutate a folder owned by someone else).
-        //
-        // RETURNING surfaces the two provenance columns so the built
-        // entity / DTO carries fresh values without a re-read.
-        let row = sqlx::query_as::<
-            _,
-            (
-                Uuid,
-                Option<Uuid>,
-                String,
-                i64,
-                i64,
-                i64,
-                Option<Uuid>,
-                Option<Uuid>,
-            ),
-        >(
-            r#"
-            INSERT INTO storage.folders
-                (name, parent_id, drive_id, created_by, updated_by)
-            VALUES ($1, $2::uuid, $3, $4, $4)
-            RETURNING id,
-                      parent_id,
-                      path,
-                      EXTRACT(EPOCH FROM created_at)::bigint,
-                      EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                      EXTRACT(EPOCH FROM tree_modified_at)::bigint,
-                      created_by,
-                      updated_by
-            "#,
+        let mut conn = self
+            .pool()
+            .acquire()
+            .await
+            .map_err(|e| DomainError::internal_error("FolderDb", format!("insert: {e}")))?;
+        let row = insert_folder(&mut conn, &name, parent_uuid, drive_id, caller_id)
+            .await
+            .map_err(|e| {
+                if displacement::is_name_taken(&e) {
+                    return DomainError::already_exists(
+                        "Folder",
+                        format!("{name} already exists in parent"),
+                    );
+                }
+                DomainError::internal_error("FolderDb", format!("insert: {e}"))
+            })?;
+
+        Self::row_to_folder(
+            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
         )
-        .bind(&name)
-        .bind(&parent_id)
-        .bind(drive_id)
-        .bind(caller_id)
-        .fetch_one(self.pool())
+    }
+
+    async fn copy_folder_alone(
+        &self,
+        source_id: &str,
+        parent_id: &str,
+        name: &str,
+        displaced: &Displaced,
+        caller_id: Uuid,
+    ) -> Result<Folder, DomainError> {
+        let source =
+            Uuid::parse_str(source_id).map_err(|_| DomainError::not_found("Folder", source_id))?;
+        let parent =
+            Uuid::parse_str(parent_id).map_err(|_| DomainError::not_found("Folder", parent_id))?;
+        let name = normalize_storage_name(name);
+        let row = retry_on_deadlock("folders.copy_alone", || async {
+            let mut tx = self.pool().begin().await?;
+            let Some(drive_id) = displacement::lock_parent(&mut tx, parent).await? else {
+                return Ok(Placed::ParentGone(parent_id.to_string()));
+            };
+            if !displacement::set_aside(&mut tx, displaced, caller_id).await? {
+                return Ok(Placed::SpotChanged);
+            }
+            // Nothing is read from the source, so nothing else would notice
+            // that it was the replaced folder itself, or inside it: the
+            // "copy" would leave an empty folder in place of a full one.
+            let source_is_live: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM storage.folders
+                                 WHERE id = $1 AND NOT is_trashed)",
+            )
+            .bind(source)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !source_is_live {
+                return Ok(Placed::SourceGone);
+            }
+            let row = insert_folder(&mut tx, &name, parent, drive_id, caller_id).await?;
+            if !displaced.sits_at(row.3, &row.1) {
+                return Ok(Placed::SpotChanged);
+            }
+            tx.commit().await?;
+            Ok(Placed::Done(row))
+        })
         .await
         .map_err(|e| {
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.code().as_deref() == Some("23505")
-            {
+            if displacement::is_name_taken(&e) {
                 return DomainError::already_exists(
                     "Folder",
                     format!("{name} already exists in parent"),
                 );
             }
-            DomainError::internal_error("FolderDb", format!("insert: {e}"))
-        })?;
+            DomainError::internal_error("FolderDb", format!("copy alone: {e}"))
+        })?
+        .into_result("Folder", source_id)?;
 
         Self::row_to_folder(
-            row.0, name, row.2, row.1, drive_id, row.3, row.4, row.5,
-            // Fresh from RETURNING — caller_id was bound to both columns.
-            row.6, row.7,
+            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
         )
     }
 
@@ -658,7 +719,7 @@ impl FolderRepository for FolderDbRepository {
                 })?
                 .ok_or_else(|| DomainError::not_found("Folder", pid.as_str()))?;
 
-                let (row, actual_name) = elect_and_insert_in_tx(
+                let (row, _) = elect_and_insert_in_tx(
                     self.pool(),
                     "folders.insert_on_conflict",
                     "Folder",
@@ -667,39 +728,9 @@ impl FolderRepository for FolderDbRepository {
                     NameKind::Folder,
                     |conn, candidate| {
                         Box::pin(async move {
-                            let row = sqlx::query_as::<
-                                _,
-                                (
-                                    Uuid,
-                                    Option<Uuid>,
-                                    String,
-                                    i64,
-                                    i64,
-                                    i64,
-                                    Option<Uuid>,
-                                    Option<Uuid>,
-                                ),
-                            >(
-                                r#"
-                                INSERT INTO storage.folders
-                                    (name, parent_id, drive_id, created_by, updated_by)
-                                VALUES ($1, $2, $3, $4, $4)
-                                RETURNING id,
-                                          parent_id,
-                                          path,
-                                          EXTRACT(EPOCH FROM created_at)::bigint,
-                                          EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                                          EXTRACT(EPOCH FROM tree_modified_at)::bigint,
-                                          created_by,
-                                          updated_by
-                                "#,
-                            )
-                            .bind(&candidate)
-                            .bind(parent_uuid)
-                            .bind(drive_id)
-                            .bind(caller_id)
-                            .fetch_one(conn)
-                            .await?;
+                            let row =
+                                insert_folder(conn, &candidate, parent_uuid, drive_id, caller_id)
+                                    .await?;
                             Ok((row, candidate))
                         })
                     },
@@ -707,16 +738,7 @@ impl FolderRepository for FolderDbRepository {
                 .await?;
 
                 Self::row_to_folder(
-                    row.0,
-                    actual_name,
-                    row.2,
-                    row.1,
-                    drive_id,
-                    row.3,
-                    row.4,
-                    row.5,
-                    row.6,
-                    row.7,
+                    row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
                 )
             }
         }
@@ -1054,131 +1076,143 @@ impl FolderRepository for FolderDbRepository {
         Ok((folders?, total))
     }
 
-    async fn rename_folder(
+    async fn relocate_folder(
         &self,
         id: &str,
-        new_name: String,
+        to: &Relocation,
+        displaced: Option<&Displaced>,
         caller_id: Uuid,
     ) -> Result<Folder, DomainError> {
+        let folder_id = Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id))?;
         // NFC-normalize the client-supplied new name — same reasoning as
-        // `create_folder` above (WebDAV `MOVE`, NC `MOVE`, REST rename all
-        // funnel here with raw client bytes). Cheap on the common path.
-        let new_name = normalize_storage_name_owned(new_name);
+        // `create_folder` above (every DAV MOVE and REST rename funnels here
+        // with raw client bytes). Cheap on the common path.
+        let new_name = to.name.as_deref().map(normalize_storage_name);
+        let (changes_parent, new_parent) = match &to.parent {
+            ParentChange::Keep => (false, None),
+            ParentChange::To(None) => (true, None),
+            ParentChange::To(Some(parent_id)) => (
+                true,
+                Some(
+                    Uuid::parse_str(parent_id)
+                        .map_err(|_| DomainError::not_found("Folder", parent_id.as_str()))?,
+                ),
+            ),
+        };
 
         // The BEFORE UPDATE trigger recomputes path/lpath for this row;
         // the AFTER UPDATE cascade trigger then batch-updates all
-        // descendants in a single UPDATE using the GiST lpath index.
+        // descendants in a single UPDATE using the GiST lpath index, and
+        // propagates a new `drive_id` to every descendant folder + file —
+        // see `migrations/20260807000000_cascade_drive_id_on_folder_move.sql`.
         // That multi-row rewrite can deadlock against the tree-ETag
         // flusher's id-ordered ancestor bump — retry instead of failing
         // the user's operation (40P01 only; 23505 still maps below).
         //
+        // Parent and name change in ONE statement, after `displaced` left
+        // its spot in the same transaction: see `relocate_file`.
+        //
         // §14: `updated_by = $3` (caller_id) — the caller mutated this
         // row, not the row's owner. In D2 a shared-drive member can
-        // rename a row they don't own; the previous `updated_by = user_id`
-        // would have silently recorded the wrong principal.
-        let row = retry_on_deadlock("folders.rename", || {
-            sqlx::query_as::<_, FolderRow>(
+        // rename a row they don't own.
+        let row = retry_on_deadlock("folders.relocate", || async {
+            let mut tx = self.pool().begin().await?;
+            if let Some(parent_id) = new_parent {
+                // Both ends are locked before the check below, so two moves
+                // that together would form a loop (A into B, B into A) run
+                // one after the other and the second one is refused. A
+                // folder inside its own subtree hangs off no drive root any
+                // more: it and everything in it would be unreachable.
+                //
+                // For the new parent this is also what
+                // `displacement::lock_parent` is for.
+                sqlx::query(
+                    "SELECT id FROM storage.folders
+                      WHERE id IN ($1, $2) ORDER BY id FOR NO KEY UPDATE",
+                )
+                .bind(parent_id)
+                .bind(folder_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if let Some(item) = displaced
+                && !displacement::set_aside(&mut tx, item, caller_id).await?
+            {
+                return Ok(Placed::SpotChanged);
+            }
+            let mut new_drive_id = None;
+            if let Some(parent_id) = new_parent {
+                let parent = sqlx::query_as::<_, (Uuid, bool)>(
+                    "SELECT p.drive_id, COALESCE(p.lpath <@ f.lpath, FALSE)
+                       FROM storage.folders p
+                       LEFT JOIN storage.folders f ON f.id = $2
+                      WHERE p.id = $1 AND NOT p.is_trashed",
+                )
+                .bind(parent_id)
+                .bind(folder_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                match parent {
+                    None => return Ok(Placed::ParentGone(parent_id.to_string())),
+                    Some((_, true)) => return Ok(Placed::IntoItself),
+                    Some((drive_id, false)) => new_drive_id = Some(drive_id),
+                }
+            }
+            let row = sqlx::query_as::<_, FolderRow>(
                 r#"
                 UPDATE storage.folders
-                   SET name = $1, updated_at = NOW(), updated_by = $3
-                 WHERE id = $2::uuid AND NOT is_trashed
+                   SET parent_id  = CASE WHEN $4 THEN $1 ELSE parent_id END,
+                       drive_id   = COALESCE($5, drive_id),
+                       name       = COALESCE($6, name),
+                       updated_at = NOW(),
+                       updated_by = $3
+                 WHERE id = $2 AND NOT is_trashed
                 RETURNING id, name, path, parent_id, drive_id,
                           EXTRACT(EPOCH FROM created_at)::bigint,
                           EXTRACT(EPOCH FROM content_modified_at)::bigint,
-                           EXTRACT(EPOCH FROM tree_modified_at)::bigint,
-                             created_by, updated_by
+                          EXTRACT(EPOCH FROM tree_modified_at)::bigint,
+                          created_by, updated_by
                 "#,
             )
+            .bind(new_parent)
+            .bind(folder_id)
+            .bind(caller_id)
+            .bind(changes_parent)
+            .bind(new_drive_id)
             .bind(&new_name)
-            .bind(id)
-            .bind(caller_id)
-            .fetch_optional(self.pool())
-        })
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.code().as_deref() == Some("23505")
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(row) = row else {
+                return Ok(Placed::SourceGone);
+            };
+            if let Some(item) = displaced
+                && !item.sits_at(row.3, &row.1)
             {
-                return DomainError::already_exists("Folder", format!("{new_name} already exists"));
+                return Ok(Placed::SpotChanged);
             }
-            DomainError::internal_error("FolderDb", format!("rename: {e}"))
-        })?
-        .ok_or_else(|| DomainError::not_found("Folder", id))?;
-
-        Self::row_to_folder(
-            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
-        )
-    }
-
-    async fn move_folder(
-        &self,
-        id: &str,
-        new_parent_id: Option<&str>,
-        caller_id: Uuid,
-    ) -> Result<Folder, DomainError> {
-        // The BEFORE UPDATE trigger recomputes path/lpath for this row;
-        // the AFTER UPDATE cascade trigger then batch-updates all
-        // descendants in a single UPDATE using the GiST lpath index.
-        // Retried on deadlock vs the tree-ETag flusher (see rename_folder).
-        //
-        // §14: `updated_by = $3` (caller_id), see rename_folder.
-        //
-        // D6: also sync `drive_id` from the destination parent on
-        // cross-drive moves. The CTE-derived `dest.drive_id` is
-        // assigned via COALESCE so a root-level move (no destination —
-        // `new_parent_id = NULL`) keeps the existing drive_id, mirroring
-        // the file move path. The cascade trigger
-        // (`cascade_folder_path`) then propagates the new drive_id to
-        // every descendant folder + file in the subtree — see
-        // `migrations/20260807000000_cascade_drive_id_on_folder_move.sql`.
-        let row = retry_on_deadlock("folders.move", || {
-            sqlx::query_as::<_, FolderRow>(
-                r#"
-                WITH dest AS (
-                    SELECT drive_id FROM storage.folders WHERE id = $1::uuid
-                )
-                UPDATE storage.folders f
-                   SET parent_id  = $1::uuid,
-                       drive_id   = COALESCE((SELECT drive_id FROM dest), f.drive_id),
-                       updated_at = NOW(),
-                       updated_by = $3
-                 WHERE f.id = $2::uuid AND NOT f.is_trashed
-                RETURNING f.id, f.name, f.path, f.parent_id, f.drive_id,
-                          EXTRACT(EPOCH FROM f.created_at)::bigint,
-                          EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
-                          EXTRACT(EPOCH FROM f.tree_modified_at)::bigint,
-                          f.created_by, f.updated_by
-                "#,
-            )
-            .bind(new_parent_id)
-            .bind(id)
-            .bind(caller_id)
-            .fetch_optional(self.pool())
+            tx.commit().await?;
+            Ok(Placed::Done(row))
         })
         .await
         .map_err(|e| {
-            // Translate the PG unique-violation (23505 on
-            // `idx_folders_unique_name`) to the semantic
-            // `AlreadyExists` DomainError so the handler layer
-            // surfaces 409 + `error_type: AlreadyExists` instead of a
-            // 500 InternalError. Mirrors the mapping `rename_folder`
-            // already does — moving a folder INTO a parent that already
-            // holds a sibling with the same name is semantically the
-            // same failure as renaming to that sibling's name, and
-            // must surface the same way so the SPA's `errors.ts`
-            // switch lands the friendly "An item with that name is
-            // already there" copy. Reported by Ed on 2026-11-01.
-            if let sqlx::Error::Database(ref db_err) = e
-                && db_err.code().as_deref() == Some("23505")
-            {
+            // A taken name is the caller's problem: 409 + `error_type:
+            // AlreadyExists`, which the SPA's `errors.ts` switch turns into
+            // the friendly "An item with that name is already there" copy,
+            // not a 500.
+            if displacement::is_name_taken(&e) {
                 return DomainError::already_exists(
                     "Folder",
-                    "destination already contains a folder with the same name".to_string(),
+                    match &new_name {
+                        Some(name) => format!("{name} already exists"),
+                        None => {
+                            "destination already contains a folder with the same name".to_string()
+                        }
+                    },
                 );
             }
-            DomainError::internal_error("FolderDb", format!("move: {e}"))
+            DomainError::internal_error("FolderDb", format!("relocate: {e}"))
         })?
-        .ok_or_else(|| DomainError::not_found("Folder", id))?;
+        .into_result("Folder", id)?;
 
         Self::row_to_folder(
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
@@ -1186,35 +1220,21 @@ impl FolderRepository for FolderDbRepository {
     }
 
     async fn delete_folder(&self, id: &str) -> Result<(), DomainError> {
-        // Delete all files whose folder is anywhere in the subtree.
-        // Uses the GiST-indexed ltree `<@` operator — O(log N) vs the
-        // O(depth × N) recursive CTE it replaces.
-        // Both statements retried on deadlock vs the tree-ETag flusher's
-        // id-ordered ancestor bump (multi-row exclusive locks).
-        retry_on_deadlock("folders.delete_files", || {
-            sqlx::query(
-                "DELETE FROM storage.files \
-                  WHERE folder_id IN ( \
-                      SELECT id FROM storage.folders \
-                       WHERE lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
-                  )",
-            )
-            .bind(id)
-            .execute(self.pool())
-        })
-        .await
-        .map_err(|e| DomainError::internal_error("FolderDb", format!("delete files: {e}")))?;
-
-        // Then delete the folder (CASCADE will remove descendant folders)
-        let result = retry_on_deadlock("folders.delete", || {
-            sqlx::query("DELETE FROM storage.folders WHERE id = $1::uuid")
-                .bind(id)
-                .execute(self.pool())
+        let folder_id = Uuid::parse_str(id).map_err(|_| DomainError::not_found("Folder", id))?;
+        // One transaction: the files used to go in a commit of their own, so
+        // a folder delete that then failed had already emptied the folder.
+        // Retried on deadlock vs the tree-ETag flusher's id-ordered ancestor
+        // bump (multi-row exclusive locks).
+        let deleted = retry_on_deadlock("folders.delete", || async {
+            let mut tx = self.pool().begin().await?;
+            let deleted = displacement::delete_folder(&mut tx, folder_id).await?;
+            tx.commit().await?;
+            Ok(deleted)
         })
         .await
         .map_err(|e| DomainError::internal_error("FolderDb", format!("delete: {e}")))?;
 
-        if result.rows_affected() == 0 {
+        if !deleted {
             return Err(DomainError::not_found("Folder", id));
         }
         Ok(())
@@ -1258,72 +1278,18 @@ impl FolderRepository for FolderDbRepository {
     // ── Trash operations ──
 
     async fn move_to_trash(&self, folder_id: &str, caller_id: Uuid) -> Result<(), DomainError> {
-        // Soft-delete the whole subtree in one statement: the root flips
-        // `is_trashed` and records `original_parent_id` so restore knows
-        // where to put it back; every descendant (folder or file) that
-        // wasn't already in trash flips `is_trashed` too but leaves the
-        // `original_*` column NULL. That NULL is the marker the restore
-        // path uses to tell "cascade-trashed with the root" from
-        // "independently trashed earlier" — the latter must stay in
-        // trash even when the root is restored.
-        //
-        // Without this cascade, descendants used to remain `is_trashed = false`
-        // and stay directly addressable by their full path (PROPFIND on
-        // `/g9-tree/file.txt` still resolved 207 even though the parent
-        // collection was gone) — a class of data-integrity drift that
-        // confused desktop-sync tree walks.
-        //
-        // §14: all three CTE branches stamp `updated_by = $2`
-        // (caller_id). The cascade is "the caller trashed this
-        // subtree", not "each owner trashed their own row".
-        let result = retry_on_deadlock("folders.trash", || {
-            sqlx::query_scalar::<_, i64>(
-                r#"
-                WITH trash_root AS (
-                    UPDATE storage.folders
-                       SET is_trashed = TRUE,
-                           trashed_at = NOW(),
-                           original_parent_id = parent_id,
-                           updated_at = NOW(),
-                           updated_by = $2
-                     WHERE id = $1::uuid AND NOT is_trashed
-                    RETURNING id, lpath
-                ),
-                trash_descendant_folders AS (
-                    UPDATE storage.folders f
-                       SET is_trashed = TRUE,
-                           trashed_at = NOW(),
-                           updated_at = NOW(),
-                           updated_by = $2
-                      FROM trash_root tr
-                     WHERE f.lpath <@ tr.lpath
-                       AND f.id != tr.id
-                       AND NOT f.is_trashed
-                    RETURNING 1
-                ),
-                trash_descendant_files AS (
-                    UPDATE storage.files fi
-                       SET is_trashed = TRUE,
-                           trashed_at = NOW(),
-                           updated_at = NOW(),
-                           updated_by = $2
-                      FROM trash_root tr
-                      JOIN storage.folders f ON f.lpath <@ tr.lpath
-                     WHERE fi.folder_id = f.id
-                       AND NOT fi.is_trashed
-                    RETURNING 1
-                )
-                SELECT COUNT(*) FROM trash_root
-                "#,
-            )
-            .bind(folder_id)
-            .bind(caller_id)
-            .fetch_one(self.pool())
+        let id =
+            Uuid::parse_str(folder_id).map_err(|_| DomainError::not_found("Folder", folder_id))?;
+        let trashed = retry_on_deadlock("folders.trash", || async {
+            let mut tx = self.pool().begin().await?;
+            let trashed = displacement::trash_folder(&mut tx, id, caller_id).await?;
+            tx.commit().await?;
+            Ok(trashed)
         })
         .await
         .map_err(|e| DomainError::internal_error("FolderDb", format!("trash: {e}")))?;
 
-        if result == 0 {
+        if !trashed {
             return Err(DomainError::not_found("Folder", folder_id));
         }
 
@@ -1446,36 +1412,7 @@ impl FolderRepository for FolderDbRepository {
     }
 
     async fn delete_folder_permanently(&self, folder_id: &str) -> Result<(), DomainError> {
-        // Delete all files whose folder is anywhere in the subtree
-        // (GiST ltree index, same pattern as delete_folder — both
-        // statements retried on deadlock vs the tree-ETag flusher).
-        retry_on_deadlock("folders.perm_delete_files", || {
-            sqlx::query(
-                "DELETE FROM storage.files \
-                  WHERE folder_id IN ( \
-                      SELECT id FROM storage.folders \
-                       WHERE lpath <@ (SELECT lpath FROM storage.folders WHERE id = $1::uuid) \
-                  )",
-            )
-            .bind(folder_id)
-            .execute(self.pool())
-        })
-        .await
-        .map_err(|e| DomainError::internal_error("FolderDb", format!("perm delete files: {e}")))?;
-
-        // Then permanently delete folder — CASCADE handles descendant folders
-        let result = retry_on_deadlock("folders.perm_delete", || {
-            sqlx::query("DELETE FROM storage.folders WHERE id = $1::uuid")
-                .bind(folder_id)
-                .execute(self.pool())
-        })
-        .await
-        .map_err(|e| DomainError::internal_error("FolderDb", format!("perm delete: {e}")))?;
-
-        if result.rows_affected() == 0 {
-            return Err(DomainError::not_found("Folder", folder_id));
-        }
-        Ok(())
+        self.delete_folder(folder_id).await
     }
 
     /// Lists every folder in a subtree rooted at `folder_id` (inclusive).

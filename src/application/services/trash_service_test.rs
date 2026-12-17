@@ -17,6 +17,7 @@ use crate::domain::entities::trashed_item::{TrashedItem, TrashedItemType};
 use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::repositories::trash_repository::TrashRepository;
 use crate::domain::services::path_service::StoragePath;
+use crate::domain::services::placement::{Displaced, Relocation};
 
 /// Test-only service that mirrors `TrashService` logic but accepts generic repos,
 /// allowing mock repositories to be injected in unit tests.
@@ -547,19 +548,11 @@ impl FileWritePort for MockFileRepository {
         unimplemented!()
     }
 
-    async fn move_file(
+    async fn relocate_file(
         &self,
         _file_id: &str,
-        _target_folder_id: Option<String>,
-        _caller_id: Uuid,
-    ) -> std::result::Result<File, DomainError> {
-        unimplemented!()
-    }
-
-    async fn rename_file(
-        &self,
-        _file_id: &str,
-        _new_name: &str,
+        _to: &Relocation,
+        _displaced: Option<&Displaced>,
         _caller_id: Uuid,
     ) -> std::result::Result<File, DomainError> {
         unimplemented!()
@@ -597,6 +590,7 @@ impl FileWritePort for MockFileRepository {
         _file_id: &str,
         _target_folder_id: Option<String>,
         _new_name: Option<&str>,
+        _displaced: Option<&Displaced>,
         _caller_id: Uuid,
     ) -> std::result::Result<File, DomainError> {
         unimplemented!()
@@ -742,19 +736,22 @@ impl FolderRepository for MockFolderRepository {
         Ok((vec![], Some(0)))
     }
 
-    async fn rename_folder(
+    async fn relocate_folder(
         &self,
         _id: &str,
-        _new_name: String,
+        _to: &Relocation,
+        _displaced: Option<&Displaced>,
         _caller_id: Uuid,
     ) -> std::result::Result<Folder, DomainError> {
         unimplemented!()
     }
 
-    async fn move_folder(
+    async fn copy_folder_alone(
         &self,
-        _id: &str,
-        _new_parent_id: Option<&str>,
+        _source_id: &str,
+        _parent_id: &str,
+        _name: &str,
+        _displaced: &Displaced,
         _caller_id: Uuid,
     ) -> std::result::Result<Folder, DomainError> {
         unimplemented!()

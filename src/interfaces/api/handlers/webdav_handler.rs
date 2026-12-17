@@ -40,6 +40,7 @@ use crate::domain::services::path_service::normalize_storage_name;
 use crate::infrastructure::services::path_resolver_service::ResolvedResource;
 use crate::infrastructure::services::webdav_dead_property_store::{DeadPropertyStore, ResourceRef};
 use crate::infrastructure::services::webdav_lock_service::lock_key;
+use crate::interfaces::api::handlers::dav_transfer::{self, DavSpot, Transfer};
 use crate::interfaces::api::handlers::sync_collection;
 use crate::interfaces::errors::AppError;
 use crate::interfaces::middleware::auth::AuthUser;
@@ -299,7 +300,8 @@ async fn resolve_webdav_scope(
         .features
         .webdav_drive_listing_prefix
         .as_str();
-    let normalized = url_path.trim_matches('/');
+    let normalized = super::dav_paths::without_empty_segments(url_path);
+    let normalized = normalized.as_str();
 
     // Mode A: empty prefix. `/webdav/` IS the drive listing.
     if drive_prefix.is_empty() {
@@ -373,7 +375,6 @@ async fn resolve_webdav_scope_or_405(
 }
 
 fn join_drive_path(root_name: &str, subpath: &str) -> String {
-    let subpath = subpath.trim_start_matches('/').trim_end_matches('/');
     if subpath.is_empty() {
         root_name.to_string()
     } else {
@@ -1411,7 +1412,7 @@ async fn handle_head(
 /// scope by that. Callsites in the fallback additionally run
 /// `authz.require(Permission::…, Resource::…)` per operation, matching
 /// the modern AuthZ path.
-async fn resolve_or_legacy(
+pub(crate) async fn resolve_or_legacy(
     state: &Arc<AppState>,
     path: &str,
     drive_id: Uuid,
@@ -3022,13 +3023,7 @@ async fn handle_move(
         .ok_or_else(|| AppError::bad_request("Destination header required"))?
         .to_string();
 
-    // Overwrite header (RFC 4918 §9.8.4): T = overwrite, F = fail if exists
-    let overwrite = req
-        .headers()
-        .get("Overwrite")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("T")
-        != "F";
+    let overwrite = dav_transfer::overwrite_allowed(req.headers());
 
     // Extract destination path from URL and percent-decode it
     let destination_path = if let Some(webdav_prefix) = destination.find("/webdav/") {
@@ -3057,12 +3052,12 @@ async fn handle_move(
     let src_drive_id = src_scope.drive_id;
     let dst_drive_id = dst_scope.drive_id;
     let source_path = src_scope.db_path;
-    let path = source_path.clone();
     let destination_path = dst_scope.db_path;
 
     // MOVE to self → 403, into own subtree / onto own ancestor → 409 (#906).
     if src_drive_id == dst_drive_id
-        && let Some(err) = super::dav_paths::move_copy_overlap_error(&path, &destination_path)
+        && let Some(err) =
+            super::dav_paths::move_copy_overlap_error(&source_path, &destination_path)
     {
         return Err(err);
     }
@@ -3094,184 +3089,21 @@ async fn handle_move(
         return Ok(resp);
     }
 
-    let file_retrieval_service = &state.applications.file_retrieval_service;
-    let file_management_service = &state.applications.file_management_service;
-    let folder_service = &state.applications.folder_service;
-
-    // Resolve the source BEFORE the Overwrite delete below: a missing
-    // source must be a plain 404 with the destination untouched (#906).
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
-        .await
-        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
-
-    // Probe destination existence for Overwrite semantics and 201 vs 204.
-    let dest_existed = if let Some(resolver) = &state.path_resolver {
-        resolver
-            .exists_in_drive(&destination_path, dst_drive_id)
-            .await
-            .unwrap_or(false)
-    } else {
-        folder_service
-            .get_folder_by_path(&destination_path, dst_drive_id)
-            .await
-            .is_ok()
-            || file_retrieval_service
-                .get_file_by_path(&destination_path, dst_drive_id)
-                .await
-                .is_ok()
-    };
-
-    if dest_existed {
-        if !overwrite {
-            return Err(AppError::precondition_failed(
-                "Destination already exists and Overwrite is F",
-            ));
-        }
-        // RFC 4918 §9.9.3: when Overwrite: T, perform a DELETE on the
-        // destination before moving. Without this the rename/move fails
-        // on a unique-index conflict (same name in same parent).
-        // AuthZ audit #2 (2026-07-12): `_with_perms` returns `DomainError`;
-        // route through `AppError::from` so authz denials surface as 404 (the
-        // anti-enum shape) instead of a `map_err → internal_error` 500 that
-        // gives a probing caller an "exists-but-denied" oracle. Also preserves
-        // `QuotaExceeded → 507`, `AlreadyExists → 409`, `InvalidInput → 400`.
-        match resolve_or_legacy(&state, &destination_path, dst_drive_id).await {
-            Some(ResolvedResource::Folder(f)) => {
-                folder_service
-                    .delete_folder_with_perms(&f.id, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-            Some(ResolvedResource::File(f)) => {
-                file_management_service
-                    .delete_file_with_perms(&f.id, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-            None => {}
-        }
-    }
-
-    let _ = file_retrieval_service;
-
-    let dest_name = destination_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&destination_path);
-    let dest_parent_path = destination_path
-        .rfind('/')
-        .map(|i| &destination_path[..i])
-        .unwrap_or("");
-    let source_parent_path = source_path
-        .rfind('/')
-        .map(|i| &source_path[..i])
-        .unwrap_or("");
-
-    match resolved {
-        ResolvedResource::Folder(folder) => {
-            // RFC 4918 §9.9.5: missing destination parent → 409 Conflict.
-            let target_parent_id = if dest_parent_path.is_empty() {
-                None
-            } else {
-                match folder_service
-                    .get_folder_by_path(dest_parent_path, dst_drive_id)
-                    .await
-                {
-                    Ok(parent) => {
-                        let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
-                            AppError::conflict(format!(
-                                "Destination parent not found: {}",
-                                dest_parent_path
-                            ))
-                        })?;
-                        state
-                            .authorization
-                            .require(
-                                Subject::User(user.id),
-                                Permission::Create,
-                                Resource::Folder(parent_uuid),
-                            )
-                            .await?;
-                        Some(parent.id)
-                    }
-                    Err(_) => {
-                        return Err(AppError::conflict(format!(
-                            "Destination parent not found: {}",
-                            dest_parent_path
-                        )));
-                    }
-                }
-            };
-
-            let move_dto = crate::application::dtos::folder_dto::MoveFolderDto {
-                parent_id: target_parent_id,
-            };
-
-            folder_service
-                .move_folder_with_perms(&folder.id, move_dto, user.id)
-                .await
-                .map_err(AppError::from)?;
-
-            if folder.name != dest_name {
-                let rename_dto = crate::application::dtos::folder_dto::RenameFolderDto {
-                    name: dest_name.to_string(),
-                };
-                folder_service
-                    .rename_folder_with_perms(&folder.id, rename_dto, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-        }
-        ResolvedResource::File(file) => {
-            // A cross-drive move always changes the parent folder id even
-            // if the RELATIVE path within each drive looks the same, so
-            // we key the "same-parent rename" fast-path off drive id
-            // agreement as well.
-            let is_same_parent =
-                src_drive_id == dst_drive_id && source_parent_path == dest_parent_path;
-            if !is_same_parent {
-                // RFC 4918 §9.9.5: missing destination parent → 409 Conflict.
-                let target_parent_id = if dest_parent_path.is_empty() {
-                    None
-                } else {
-                    let parent = folder_service
-                        .get_folder_by_path(dest_parent_path, dst_drive_id)
-                        .await
-                        .map_err(|_| {
-                            AppError::conflict(format!(
-                                "Destination parent not found: {}",
-                                dest_parent_path
-                            ))
-                        })?;
-                    let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
-                        AppError::conflict(format!(
-                            "Destination parent not found: {}",
-                            dest_parent_path
-                        ))
-                    })?;
-                    state
-                        .authorization
-                        .require(
-                            Subject::User(user.id),
-                            Permission::Create,
-                            Resource::Folder(parent_uuid),
-                        )
-                        .await?;
-                    Some(parent.id)
-                };
-                file_management_service
-                    .move_file_with_perms(&file.id, user.id, target_parent_id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-            if file.name != dest_name {
-                file_management_service
-                    .rename_file_with_perms(&file.id, user.id, dest_name)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-        }
-    }
+    let moved = dav_transfer::transfer(
+        &state,
+        user.id,
+        Transfer::Move,
+        DavSpot {
+            drive_id: src_drive_id,
+            path: &source_path,
+        },
+        DavSpot {
+            drive_id: dst_drive_id,
+            path: &destination_path,
+        },
+        overwrite,
+    )
+    .await?;
 
     // Dead properties follow the resource automatically across MOVE
     // and RENAME: the rows in `storage.webdav_dead_properties` key on
@@ -3281,14 +3113,8 @@ async fn handle_move(
     // changes). RFC 4918 §9.9 "MOVE preserves properties" satisfied
     // by the database invariant, no store call needed.
 
-    // RFC 4918 §9.9.5: 201 Created when destination is new, 204 when overwritten.
-    let status = if dest_existed {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::CREATED
-    };
     Ok(Response::builder()
-        .status(status)
+        .status(moved.status())
         .body(Body::empty())
         .unwrap())
 }
@@ -3329,13 +3155,7 @@ async fn handle_copy(
         .ok_or_else(|| AppError::bad_request("Destination header required"))?
         .to_string();
 
-    // Overwrite header (RFC 4918 §9.8.4): T = overwrite, F = fail if exists
-    let overwrite = req
-        .headers()
-        .get("Overwrite")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("T")
-        != "F";
+    let overwrite = dav_transfer::overwrite_allowed(req.headers());
 
     // Extract destination path from URL and percent-decode it
     let destination_path = if let Some(webdav_prefix) = destination.find("/webdav/") {
@@ -3384,169 +3204,30 @@ async fn handle_copy(
         return Ok(resp);
     }
 
-    // Get depth from Depth header
-    let depth = req
+    let with_members = req
         .headers()
         .get("Depth")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("infinity");
+        .is_none_or(|depth| depth.trim() != "0");
 
-    // Get services from state
-    let file_retrieval_service = &state.applications.file_retrieval_service;
-    let folder_service = &state.applications.folder_service;
-    let file_management_service = &state.applications.file_management_service;
+    let copied = dav_transfer::transfer(
+        &state,
+        user.id,
+        Transfer::Copy { with_members },
+        DavSpot {
+            drive_id: src_drive_id,
+            path: &source_path,
+        },
+        DavSpot {
+            drive_id: dst_drive_id,
+            path: &destination_path,
+        },
+        overwrite,
+    )
+    .await?;
 
-    // Scope already resolved above; keep `path` alias for downstream code
-    // that still reads `path` under its original name.
-    let _path = source_path.clone();
-
-    // Resolve the source BEFORE the Overwrite delete below: a missing
-    // source must be a plain 404 with the destination untouched (#906).
-    let resolved = resolve_or_legacy(&state, &source_path, src_drive_id)
-        .await
-        .ok_or_else(|| AppError::not_found(format!("Resource not found: {}", source_path)))?;
-
-    // Probe destination existence for Overwrite semantics and 201 vs 204.
-    let dest_existed = if let Some(resolver) = &state.path_resolver {
-        resolver
-            .exists_in_drive(&destination_path, dst_drive_id)
-            .await
-            .unwrap_or(false)
-    } else {
-        folder_service
-            .get_folder_by_path(&destination_path, dst_drive_id)
-            .await
-            .is_ok()
-            || file_retrieval_service
-                .get_file_by_path(&destination_path, dst_drive_id)
-                .await
-                .is_ok()
-    };
-
-    if dest_existed {
-        if !overwrite {
-            return Err(AppError::precondition_failed(
-                "Destination already exists and Overwrite is F",
-            ));
-        }
-        // RFC 4918 §9.8.4: when Overwrite: T, the server MUST perform a
-        // DELETE on the destination before the copy. Without this the copy
-        // service returns a unique-index conflict (500).
-        // AuthZ audit #2 (2026-07-12): `_with_perms` returns `DomainError`;
-        // route through `AppError::from` so authz denials surface as 404 (the
-        // anti-enum shape) instead of a `map_err → internal_error` 500 that
-        // gives a probing caller an "exists-but-denied" oracle. Also preserves
-        // `QuotaExceeded → 507`, `AlreadyExists → 409`, `InvalidInput → 400`.
-        match resolve_or_legacy(&state, &destination_path, dst_drive_id).await {
-            Some(ResolvedResource::Folder(f)) => {
-                folder_service
-                    .delete_folder_with_perms(&f.id, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-            Some(ResolvedResource::File(f)) => {
-                file_management_service
-                    .delete_file_with_perms(&f.id, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-            None => {}
-        }
-    }
-
-    let _ = file_retrieval_service;
-
-    let dest_name = destination_path
-        .rsplit('/')
-        .next()
-        .unwrap_or(&destination_path);
-    let dest_parent_path = destination_path
-        .rfind('/')
-        .map(|i| &destination_path[..i])
-        .unwrap_or("");
-
-    // RFC 4918 §9.8.5: if the destination parent does not exist, return 409.
-    let target_parent_id = if dest_parent_path.is_empty() {
-        None
-    } else {
-        match folder_service
-            .get_folder_by_path(dest_parent_path, dst_drive_id)
-            .await
-        {
-            Ok(parent) => {
-                let parent_uuid = Uuid::parse_str(&parent.id).map_err(|_| {
-                    AppError::conflict(format!(
-                        "Destination parent not found: {}",
-                        dest_parent_path
-                    ))
-                })?;
-                state
-                    .authorization
-                    .require(
-                        Subject::User(user.id),
-                        Permission::Create,
-                        Resource::Folder(parent_uuid),
-                    )
-                    .await?;
-                Some(parent.id)
-            }
-            Err(_) => {
-                return Err(AppError::conflict(format!(
-                    "Destination parent not found: {}",
-                    dest_parent_path
-                )));
-            }
-        }
-    };
-
-    // AuthZ audit #2 (2026-07-12): route service errors through
-    // `AppError::from` so authz denials from `_with_perms` surface as 404
-    // (the anti-enum shape) instead of a `map_err → internal_error` 500
-    // that gives a probing caller an "exists-but-denied" oracle. Also
-    // preserves `QuotaExceeded → 507`, `AlreadyExists → 409`,
-    // `InvalidInput → 400` shapes.
-    match resolved {
-        ResolvedResource::Folder(folder) => {
-            let recursive = depth != "0";
-            if recursive {
-                file_management_service
-                    .copy_folder_tree_with_perms(
-                        &folder.id,
-                        user.id,
-                        target_parent_id,
-                        Some(dest_name.to_string()),
-                    )
-                    .await
-                    .map_err(AppError::from)?;
-            } else {
-                let create_dto = crate::application::dtos::folder_dto::CreateFolderDto {
-                    name: dest_name.to_string(),
-                    parent_id: target_parent_id,
-                    on_conflict: Default::default(),
-                };
-                folder_service
-                    .create_folder_with_perms(create_dto, user.id)
-                    .await
-                    .map_err(AppError::from)?;
-            }
-        }
-        ResolvedResource::File(file) => {
-            let copy_name = (file.name != dest_name).then(|| dest_name.to_string());
-            file_management_service
-                .copy_file_with_perms(&file.id, user.id, target_parent_id, copy_name)
-                .await
-                .map_err(AppError::from)?;
-        }
-    }
-
-    // RFC 4918 §9.8.5: 201 Created when destination is new, 204 when overwritten.
-    let status = if dest_existed {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::CREATED
-    };
     Ok(Response::builder()
-        .status(status)
+        .status(copied.status())
         .body(Body::empty())
         .unwrap())
 }

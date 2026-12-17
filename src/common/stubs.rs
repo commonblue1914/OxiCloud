@@ -38,6 +38,7 @@ use crate::domain::repositories::folder_repository::FolderRepository;
 use crate::domain::services::authorization::{Permission, Subject};
 use crate::domain::services::i18n_service::{I18nResult, I18nService, Locale};
 use crate::domain::services::path_service::StoragePath;
+use crate::domain::services::placement::{Displaced, Relocation};
 
 // ---------------------------------------------------------------------------
 // ZipPort
@@ -158,10 +159,11 @@ impl FileWritePort for StubFileWritePort {
         Ok(File::default())
     }
 
-    async fn move_file(
+    async fn relocate_file(
         &self,
         _file_id: &str,
-        _target_folder_id: Option<String>,
+        _to: &Relocation,
+        _displaced: Option<&Displaced>,
         _caller_id: Uuid,
     ) -> Result<File, DomainError> {
         Ok(File::default())
@@ -172,15 +174,7 @@ impl FileWritePort for StubFileWritePort {
         _file_id: &str,
         _target_folder_id: Option<String>,
         _new_name: Option<&str>,
-        _caller_id: Uuid,
-    ) -> Result<File, DomainError> {
-        Ok(File::default())
-    }
-
-    async fn rename_file(
-        &self,
-        _file_id: &str,
-        _new_name: &str,
+        _displaced: Option<&Displaced>,
         _caller_id: Uuid,
     ) -> Result<File, DomainError> {
         Ok(File::default())
@@ -290,19 +284,22 @@ impl FolderRepository for StubFolderStoragePort {
         Ok((Vec::new(), Some(0)))
     }
 
-    async fn rename_folder(
+    async fn relocate_folder(
         &self,
         _id: &str,
-        _new_name: String,
+        _to: &Relocation,
+        _displaced: Option<&Displaced>,
         _caller_id: Uuid,
     ) -> Result<Folder, DomainError> {
         Ok(Folder::default())
     }
 
-    async fn move_folder(
+    async fn copy_folder_alone(
         &self,
-        _id: &str,
-        _new_parent_id: Option<&str>,
+        _source_id: &str,
+        _parent_id: &str,
+        _name: &str,
+        _displaced: &Displaced,
         _caller_id: Uuid,
     ) -> Result<Folder, DomainError> {
         Ok(Folder::default())

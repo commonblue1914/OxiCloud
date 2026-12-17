@@ -9,6 +9,7 @@ use crate::common::errors::DomainError;
 use crate::domain::entities::file::File;
 use crate::domain::services::name_conflict::ConflictPolicy;
 use crate::domain::services::path_service::StoragePath;
+use crate::domain::services::placement::{Displaced, Relocation};
 
 // Re-export domain repository traits for backward compatibility.
 // The canonical definitions now live in domain/repositories/.
@@ -318,24 +319,19 @@ pub trait FileWritePort: Send + Sync + 'static {
         .await
     }
 
-    /// Moves a file to another folder. `caller_id` is stamped into
-    /// `updated_by` alongside the `updated_at = NOW()` bump
-    /// (§14 provenance — authorship belongs to the caller, not to
-    /// the destination folder's owner).
-    async fn move_file(
+    /// Moves a file to another folder, renames it, or both, as one change.
+    /// `caller_id` is stamped into `updated_by` alongside the
+    /// `updated_at = NOW()` bump (§14 provenance — authorship belongs to
+    /// the caller, not to the destination folder's owner).
+    ///
+    /// `displaced` gives up its spot in the same transaction: either the
+    /// file sits where it was, or nothing changed at all. Without it a taken
+    /// name is `AlreadyExists`.
+    async fn relocate_file(
         &self,
         file_id: &str,
-        target_folder_id: Option<String>,
-        caller_id: Uuid,
-    ) -> Result<File, DomainError>;
-
-    /// Renames a file (same folder, different name). `caller_id` is
-    /// stamped into `updated_by` alongside the `updated_at = NOW()`
-    /// bump (§14 provenance).
-    async fn rename_file(
-        &self,
-        file_id: &str,
-        new_name: &str,
+        to: &Relocation,
+        displaced: Option<&Displaced>,
         caller_id: Uuid,
     ) -> Result<File, DomainError>;
 
@@ -401,11 +397,14 @@ pub trait FileWritePort: Send + Sync + 'static {
     /// `caller_id` is stamped into both `created_by` and `updated_by`
     /// on the new row (§14 provenance — the caller authored this copy,
     /// not the destination folder's owner).
+    ///
+    /// `displaced`: see [`Self::relocate_file`].
     async fn copy_file(
         &self,
         file_id: &str,
         target_folder_id: Option<String>,
         new_name: Option<&str>,
+        displaced: Option<&Displaced>,
         caller_id: Uuid,
     ) -> Result<File, DomainError>;
 
@@ -418,12 +417,16 @@ pub trait FileWritePort: Send + Sync + 'static {
     /// Uses a PL/pgSQL function: O(depth) folder INSERTs + 1 file batch
     /// + 1 ref_count batch.  Replaces the N+1 sequential copy pattern.
     ///
+    /// `displaced`: see [`Self::relocate_file`].
+    ///
     /// Default: returns error (only PostgreSQL backend implements this).
     async fn copy_folder_tree(
         &self,
         _source_folder_id: &str,
         _target_parent_id: Option<String>,
         _dest_name: Option<String>,
+        _displaced: Option<&Displaced>,
+        _caller_id: Uuid,
     ) -> Result<CopyFolderTreeResult, DomainError> {
         Err(DomainError::internal_error(
             "FileWritePort",

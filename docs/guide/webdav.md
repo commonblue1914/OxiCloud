@@ -206,7 +206,8 @@ OxiCloud streams PROPFIND responses, so listing directories with thousands of fi
 
 - the WebDAV handler is only an HTTP adapter; file and folder operations still go through the same application services used by the REST API
 - HTTP Basic Authentication is supported for DAV clients, while authorization rules remain the same as the rest of OxiCloud
-- delete operations integrate with trash when the trash feature is enabled
+- a file or folder that a `MOVE` or `COPY` replaces goes to the trash when the trash feature is enabled, and a `MOVE` or `COPY` that fails changes nothing. Inside an [external mount](/external-mounts#moving-and-renaming) there is no trash
+- `DELETE` at `/webdav/` is permanent: it does not use the trash
 
 ## Troubleshooting
 

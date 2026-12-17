@@ -41,6 +41,8 @@ Session creation and session revocation can update multiple tables in a single l
 
 Moves, renames, trash operations, and other multi-step metadata changes rely on transactions so the tree stays consistent.
 
+A MOVE or COPY that replaces an item sets that item aside and puts the new one in its place in the same transaction, see [Storage Safety](/architecture/file-system-safety#replace-flow-move-and-copy-onto-an-existing-item). Folder moves first lock both ends, in a fixed order, so that two folders moved into each other at the same time cannot cut a subtree loose.
+
 ## Isolation Levels
 
 OxiCloud can use different isolation levels depending on the operation.
