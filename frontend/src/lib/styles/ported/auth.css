@@ -611,9 +611,12 @@
    the glyph alpha comes from the data-URI, the colour from a token.
    ============================================================ */
 
-/* — Brand wordmark: the ownable "Oxi" accent lockup (DESIGN-SYSTEM §3) — */
+/* — Brand wordmark: the ownable "Oxi" accent lockup (DESIGN-SYSTEM §3).
+     Drawn in the link inks, not the button gradient: the button blues are
+     dark enough to carry white text, which leaves them dim as text on the
+     dark sign-in card. — */
 .brand-oxi {
-    background: var(--color-accent-gradient);
+    background: linear-gradient(135deg, var(--color-accent-text), var(--color-accent-mid));
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;

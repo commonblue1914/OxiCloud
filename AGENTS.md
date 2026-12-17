@@ -89,10 +89,10 @@ The logo is the blue cloud with the N. Its geometry lives in
 `frontend/src/lib/icons/brandMark.ts`; the static files under
 `frontend/static/logo/` and the Askama pages keep literal copies, and
 `frontend/src/lib/components/BrandLogo.test.ts` fails if one drifts.
-Buttons and links use the logo's blue: `--color-accent` (#3474bd) and
-friends in `resources/themes/tokens.css`, locked together with the logo
-gradient by `scripts/check-brand-drift.mjs`. The optional Basalt and
-Slate themes keep their own palettes.
+Buttons and links use the logo's blue: `--color-accent` (#3474bd, a
+lighter #5a99d9 at night) and friends in `resources/themes/tokens.css`;
+the logo gradient there is locked by `scripts/check-brand-drift.mjs`.
+The optional Basalt and Slate themes keep their own palettes.
 
 Credit is not optional: `LICENSE` keeps OxiCloud's copyright notice, and
 the About dialog (`user_menu.based_on`) and README say OxiNimbus is based

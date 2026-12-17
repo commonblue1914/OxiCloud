@@ -115,9 +115,8 @@
 		height: auto;
 	}
 
-	/* The logo in its own colour. `--color-accent` is the one accent token
-	   with no `light-dark()` in it (#3474bd flat), which is what the mark
-	   needs: the brand blue is the brand blue on either ground. */
+	/* The logo in its own colour: `--color-accent`, the brand blue, a
+	   shade lighter at night so the mark stands off the dark page. */
 	.errpage__cloud {
 		fill: var(--color-accent);
 	}
