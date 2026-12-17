@@ -220,7 +220,7 @@ fn user_to_contact(user: PublicUserDto) -> ContactDto {
         }],
         phone: vec![],
         address: vec![],
-        organization: Some("OxiCloud".to_string()),
+        organization: Some("OxiNimbus".to_string()),
         title: None,
         notes: None,
         photo_url: user.image.clone(),
@@ -313,9 +313,11 @@ pub async fn list_address_books(
                 let now = Utc::now();
                 response.push(AddressBookResponse {
                     id: SYSTEM_BOOK_ID.to_string(),
-                    name: "OxiCloud Users".to_string(),
+                    name: "OxiNimbus Users".to_string(),
                     owner_id: "system".to_string(),
-                    description: Some("All users registered on this OxiCloud instance".to_string()),
+                    description: Some(
+                        "All users registered on this OxiNimbus instance".to_string(),
+                    ),
                     color: None,
                     is_readonly: true,
                     is_system: true,

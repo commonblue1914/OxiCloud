@@ -478,11 +478,11 @@ impl std::fmt::Display for ScopeParseError {
             ),
             Self::Unprefixed { token } => write!(
                 f,
-                "`{token}` has no `oxicloud:` prefix — OxiCloud scopes are \
+                "`{token}` has no `oxicloud:` prefix — OxiNimbus scopes are \
                  namespaced so they cannot collide with OIDC's reserved names"
             ),
             Self::UnknownArea { name } => {
-                write!(f, "`{name}` is not an OxiCloud area")
+                write!(f, "`{name}` is not an OxiNimbus area")
             }
             Self::Reserved { name } => write!(
                 f,

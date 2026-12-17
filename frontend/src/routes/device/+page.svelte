@@ -145,7 +145,7 @@
 	});
 </script>
 
-<svelte:head><title>{t('device.title', 'Device verification')} · OxiCloud</title></svelte:head>
+<svelte:head><title>{t('device.title', 'Device verification')} · OxiNimbus</title></svelte:head>
 
 <main class="device">
 	<div class="device__card">
@@ -157,7 +157,7 @@
 					/>
 				</svg>
 			</div>
-			<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Cloud</div>
+			<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Nimbus</div>
 		</div>
 		<h1>{t('device.title', 'Device verification')}</h1>
 

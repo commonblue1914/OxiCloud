@@ -2567,9 +2567,9 @@ pub async fn send_smtp_test(
 
     let message = crate::application::ports::email_sender::EmailMessage {
         to: recipient.clone(),
-        subject: "OxiCloud SMTP test".to_string(),
+        subject: "OxiNimbus SMTP test".to_string(),
         text_body: format!(
-            "This is a diagnostic message sent from your OxiCloud instance.\n\
+            "This is a diagnostic message sent from your OxiNimbus instance.\n\
              \n\
              If you are reading this, your SMTP relay accepted the message — \
              outbound email is wired up correctly.\n\

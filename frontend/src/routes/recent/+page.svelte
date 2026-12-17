@@ -370,7 +370,7 @@
 	});
 </script>
 
-<svelte:head><title>{t('nav.recent', 'Recent')} · OxiCloud</title></svelte:head>
+<svelte:head><title>{t('nav.recent', 'Recent')} · OxiNimbus</title></svelte:head>
 
 <ResourceList
 	title={t('nav.recent', 'Recent')}

@@ -133,7 +133,7 @@ impl WebhookFormat {
             }
             Self::Ntfy => json!({
                 "topic":    target,
-                "title":    format!("OxiCloud: {}", alert.job),
+                "title":    format!("OxiNimbus: {}", alert.job),
                 "message":  alert.summary(),
                 // ntfy's scale is 1–5. Data loss is the case worth
                 // breaking a do-not-disturb rule for; other appearances
@@ -392,7 +392,7 @@ mod tests {
 
         let ntfy = WebhookFormat::Ntfy.body(&a, Some("oxicloud-alerts"));
         assert_eq!(ntfy["topic"], "oxicloud-alerts");
-        assert_eq!(ntfy["title"], "OxiCloud: backend_consistency");
+        assert_eq!(ntfy["title"], "OxiNimbus: backend_consistency");
         assert!(
             ntfy["message"]
                 .as_str()

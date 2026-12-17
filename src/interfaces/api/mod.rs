@@ -870,9 +870,9 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         // hash on every developer's local checkout (each with its own
         // `git describe` output) and false-positive the check on
         // every PR. See build.rs → strip_describe_suffix().
-        title = "OxiCloud API",
+        title = "OxiNimbus API",
         version = env!("OXICLOUD_TAG"),
-        description = "REST API for OxiCloud — self-hosted cloud storage, calendar & contacts",
+        description = "REST API for OxiNimbus — self-hosted cloud storage, calendar & contacts",
         license(name = "MIT")
     )
 )]

@@ -83,7 +83,7 @@ async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// Returns the application version from Cargo.toml (compile-time constant)
 async fn get_version() -> AxumJson<serde_json::Value> {
     AxumJson(json!({
-        "name": "OxiCloud",
+        "name": "OxiNimbus",
         "version": env!("OXICLOUD_VERSION")
     }))
 }

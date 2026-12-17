@@ -42,7 +42,14 @@ services:
       retries: 5
 
   oxicloud:
-    image: diocrafts/oxicloud:latest
+    # OxiNimbus publishes no image yet, so this tag is local only and
+    # `pull_policy: build` makes `docker compose up` build THIS checkout.
+    # With a registry image here and no pull policy, Compose pulls first
+    # and only builds when the pull fails: `diocrafts/oxicloud:latest`
+    # pulled fine, so `docker compose up` silently ran upstream OxiCloud
+    # instead of this fork.
+    image: oxinimbus:local
+    pull_policy: build
     restart: always
     environment:
       # Return freed heap pages to the OS promptly. mimalloc retains them by

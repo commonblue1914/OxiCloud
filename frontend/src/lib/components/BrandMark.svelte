@@ -36,7 +36,7 @@
 			/>
 		</svg>
 	</div>
-	<div class="app-name">OxiCloud</div>
+	<div class="app-name">OxiNimbus</div>
 {/snippet}
 
 {#if href}

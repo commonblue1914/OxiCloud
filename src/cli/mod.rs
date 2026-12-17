@@ -54,7 +54,7 @@ pub mod user;
 #[command(
     name = "oxicloud",
     version,
-    about = "OxiCloud operator toolbox — subcommand entrypoint for \
+    about = "OxiNimbus operator toolbox — subcommand entrypoint for \
              operational tasks that don't belong in the main server \
              binary. Run `oxicloud` (with no subcommand) to start the \
              server."

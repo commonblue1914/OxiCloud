@@ -373,7 +373,7 @@ fn build_streaming_calendar_ics(
         let mut head = String::with_capacity(128);
         let _ = write!(
             head,
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\nX-WR-CALNAME:{}\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\nX-WR-CALNAME:{}\r\n",
             calendar_name
         );
         yield Bytes::from(head);

@@ -101,10 +101,10 @@
 	async function showAbout() {
 		close();
 		await confirmDialog({
-			title: t('user_menu.about', 'About OxiCloud'),
+			title: t('user_menu.about', 'About OxiNimbus'),
 			message: t(
 				'about.description',
-				'OxiCloud — a fast, self-hosted file storage and sync server.'
+				'OxiNimbus — a fast, self-hosted file storage and sync server.'
 			),
 			confirmText: t('common.ok', 'OK'),
 			cancelText: t('common.close', 'Close')

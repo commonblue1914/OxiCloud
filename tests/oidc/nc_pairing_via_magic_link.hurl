@@ -98,7 +98,7 @@ HTTP 200
 [Captures]
 magic_token: jsonpath "$.text_body" regex "/magic/v1/([A-Za-z0-9_-]+)"
 [Asserts]
-jsonpath "$.subject" == "Sign in to OxiCloud"
+jsonpath "$.subject" == "Sign in to OxiNimbus"
 jsonpath "$.text_body" contains "/magic/v1/"
 # The pairing token must NOT be in the email. It is associated
 # server-side; putting it here would let anyone who could read OR

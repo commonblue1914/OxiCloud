@@ -109,7 +109,7 @@ impl DriveManagementService {
             );
             return Err(DomainError::access_denied(
                 "Drive",
-                "Only OxiCloud administrators can create shared drives.",
+                "Only OxiNimbus administrators can create shared drives.",
             ));
         }
 

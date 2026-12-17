@@ -11,7 +11,7 @@
 #     email + any password returns 401 Invalid credentials
 #     (anti-enumeration uniform response); the SMTP mock captures a
 #     LOGIN COACHING email whose subject is
-#     "Sign in to OxiCloud via SSO". No login token is minted —
+#     "Sign in to OxiNimbus via SSO". No login token is minted —
 #     federated identities are IdP-owned, so even on a user-driven
 #     recovery flow we must NOT hand out a session primitive that
 #     bypasses the IdP's MFA / step-up / revocation contract.

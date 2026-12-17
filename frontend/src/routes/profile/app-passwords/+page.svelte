@@ -223,7 +223,7 @@
 	});
 </script>
 
-<svelte:head><title>{t('nav.profile', 'Profile')} · OxiCloud</title></svelte:head>
+<svelte:head><title>{t('nav.profile', 'Profile')} · OxiNimbus</title></svelte:head>
 
 <ContentSection title={t('profile.section_app_passwords', 'App passwords')}>
 	{#if session.user}

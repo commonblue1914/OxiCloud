@@ -1213,11 +1213,11 @@
 				class="nav-item nav-item--back"
 				href={resolve('/files')}
 				data-testid="appshell-nav-admin-back-link"
-				title={sidebarCollapsed ? t('nav.back_to_app', 'Back to OxiCloud') : undefined}
+				title={sidebarCollapsed ? t('nav.back_to_app', 'Back to OxiNimbus') : undefined}
 				onclick={() => (sidebarOpen = false)}
 			>
 				<Icon name="arrow-left" />
-				<span>{t('nav.back_to_app', 'Back to OxiCloud')}</span>
+				<span>{t('nav.back_to_app', 'Back to OxiNimbus')}</span>
 			</a>
 		{/if}
 		<!--
@@ -1282,7 +1282,7 @@
 		     doesn't jump between routes. -->
 		<div class="storage-container storage-container--version">
 			<div class="storage-title">
-				<Icon name="tag" /> <span>{t('sidebar.oxicloud_version', 'OxiCloud')}</span>
+				<Icon name="tag" /> <span>{t('sidebar.oxicloud_version', 'OxiNimbus')}</span>
 			</div>
 			<div class="storage-version-value">v{serverConfig.version}</div>
 		</div>

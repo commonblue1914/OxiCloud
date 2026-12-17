@@ -2722,7 +2722,7 @@
 	});
 </script>
 
-<svelte:head><title>{t('nav.files', 'Files')} · OxiCloud</title></svelte:head>
+<svelte:head><title>{t('nav.files', 'Files')} · OxiNimbus</title></svelte:head>
 
 <svelte:window
 	onkeydown={onKeydown}

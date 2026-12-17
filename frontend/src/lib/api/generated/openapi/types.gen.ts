@@ -12916,7 +12916,7 @@ export type UpdateDrivePoliciesData = {
 
 export type UpdateDrivePoliciesErrors = {
     /**
-     * Drive not found OR caller is not OxiCloud admin
+     * Drive not found OR caller is not OxiNimbus admin
      */
     404: ApiErrorBody;
 };
@@ -12952,7 +12952,7 @@ export type UpdateDriveQuotaErrors = {
      */
     400: ApiErrorBody;
     /**
-     * Drive not found OR caller is not OxiCloud admin
+     * Drive not found OR caller is not OxiNimbus admin
      */
     404: ApiErrorBody;
 };

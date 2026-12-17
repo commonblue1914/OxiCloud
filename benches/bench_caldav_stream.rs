@@ -93,7 +93,7 @@ mod before {
         let mut buf = String::with_capacity(256 + events.len() * 320);
         let _ = write!(
             buf,
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\nX-WR-CALNAME:{}\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\nX-WR-CALNAME:{}\r\n",
             calendar_name
         );
         for group in caldav_bench::group_objects_by_uid(events) {
@@ -117,7 +117,7 @@ fn vevent_body(uid: &str, start: DateTime<Utc>, exception: bool) -> String {
     let dt = start.format("%Y%m%dT%H%M%SZ");
     let dtend = (start + chrono::Duration::minutes(45)).format("%Y%m%dT%H%M%SZ");
     let mut v = String::with_capacity(640);
-    v.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n");
+    v.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n");
     v.push_str("BEGIN:VEVENT\r\n");
     let _ = write!(v, "UID:{uid}\r\nDTSTAMP:20260701T120000Z\r\n");
     let _ = write!(v, "DTSTART:{dt}\r\nDTEND:{dtend}\r\n");
@@ -487,7 +487,7 @@ async fn main() {
     drop(events_all);
     // Streamed ICS: header + per-page chunks + footer (the handler loop).
     let mut after_ics = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\nX-WR-CALNAME:Agenda grande\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\nX-WR-CALNAME:Agenda grande\r\n",
     );
     let ics_pages: Vec<Vec<CalendarEventDto>> = {
         use futures::TryStreamExt;

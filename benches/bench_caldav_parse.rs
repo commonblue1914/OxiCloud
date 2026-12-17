@@ -251,7 +251,7 @@ mod before {
 fn build_vevent_body(i: usize, variant: usize) -> String {
     let uid = format!("evt-{i:05}@oxicloud.bench");
     let mut v = String::with_capacity(1400);
-    v.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n");
+    v.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n");
     v.push_str("BEGIN:VEVENT\r\n");
     v.push_str(&format!("UID:{uid}\r\n"));
     v.push_str("DTSTAMP:20260701T120000Z\r\n");
@@ -395,7 +395,7 @@ fn main() {
         let mut out = Vec::with_capacity(blocks.len());
         for block in blocks {
             let wrapped = format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n{}END:VCALENDAR\r\n",
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n{}END:VCALENDAR\r\n",
                 block,
             );
             out.push(before::from_ical(&wrapped).expect("before import"));
@@ -517,7 +517,7 @@ fn main() {
     }
     for (evt, block) in after_events.iter().zip(&before_blocks) {
         let wrapped = format!(
-            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n{}END:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n{}END:VCALENDAR\r\n",
             block,
         );
         if evt.ical_data() != wrapped {

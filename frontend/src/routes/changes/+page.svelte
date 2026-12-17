@@ -352,7 +352,7 @@
 	});
 </script>
 
-<svelte:head><title>{t('nav.changes', 'Changes')} · OxiCloud</title></svelte:head>
+<svelte:head><title>{t('nav.changes', 'Changes')} · OxiNimbus</title></svelte:head>
 
 <!--
 	NO PATH COLUMN — and `showPath={false}` is EXPLICIT because the prop

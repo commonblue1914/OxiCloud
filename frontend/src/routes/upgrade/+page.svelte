@@ -139,7 +139,7 @@
 					/>
 				</svg>
 			</div>
-			<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Cloud</div>
+			<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Nimbus</div>
 		</div>
 
 		<h1 class="auth-title">{t('upgrade.title', 'Upgrade to a full account')}</h1>

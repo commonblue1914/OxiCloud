@@ -50,7 +50,7 @@
 		onclick={continueToApp}
 	>
 		<Icon name="folder" />
-		{t('nextcloud.continue_to_app', 'Continue to OxiCloud')}
+		{t('nextcloud.continue_to_app', 'Continue to OxiNimbus')}
 	</button>
 	<button
 		type="button"
