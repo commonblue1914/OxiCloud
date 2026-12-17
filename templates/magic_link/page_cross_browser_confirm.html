@@ -28,8 +28,23 @@
       <div class="auth-panel">
         <div class="auth-logo">
           <div class="auth-logo-icon">
-            <svg viewBox="0 0 500 500">
-              <path d="M345 310c32 0 58-26 58-58s-26-58-58-58c-6.2 0-12 0.9-17.5 2.7C318 166 289 143 255 143c-34.3 0-63.1 22.6-73 53.7C176.9 195.7 171 195 165 195c-32 0-58 26-58 58s26 58 58 58h180z" fill="#fff"/>
+            <!-- The OxiNimbus mark; same paths as BrandLogo.svelte
+                 (BrandLogo.test.ts checks this copy). -->
+            <svg viewBox="0 0 830 533" width="52" height="33" aria-hidden="true">
+              <defs>
+                <linearGradient id="oxl-base" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="533">
+                  <stop offset="0" stop-color="#70b6ee"/><stop offset=".42" stop-color="#5896cb"/>
+                  <stop offset=".75" stop-color="#4178aa"/><stop offset="1" stop-color="#2c5a87"/>
+                </linearGradient>
+                <radialGradient id="oxl-shine" gradientUnits="userSpaceOnUse" cx="337" cy="92" r="330">
+                  <stop offset="0" stop-color="#d8edfd" stop-opacity=".95"/>
+                  <stop offset=".45" stop-color="#d8edfd" stop-opacity=".34"/>
+                  <stop offset="1" stop-color="#d8edfd" stop-opacity="0"/>
+                </radialGradient>
+              </defs>
+              <path d="M160 533A158 158 0 1 1 174.23 217.64A242 242 0 0 1 655.77 217.64A158 158 0 1 1 670 533Z" fill="url(#oxl-base)"/>
+              <path d="M160 533A158 158 0 1 1 174.23 217.64A242 242 0 0 1 655.77 217.64A158 158 0 1 1 670 533Z" fill="url(#oxl-shine)"/>
+              <path d="M261 455V161H332L495 339V161H568V455H490L334 288V455Z" fill="#fff"/>
             </svg>
           </div>
           <div class="auth-logo-text">OxiNimbus</div>

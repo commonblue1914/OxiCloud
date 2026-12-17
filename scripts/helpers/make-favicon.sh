@@ -10,9 +10,9 @@
 # Bitwarden showed no icon, and `ocs_handler.rs` advertises that same URL to
 # NextCloud clients as the instance favicon.
 #
-# Source is `logo/logo-plain.svg` — the mark on its light circle. NOT
-# `maskable-*.png`: those are Android adaptive icons drawn inside a safe
-# zone, so the cloud ends up small and off-centre at favicon sizes.
+# Source is `logo/logo-plain.svg` — the colour mark on a transparent square.
+# NOT `maskable-*.png`: those are Android adaptive icons drawn inside a safe
+# zone, so the cloud ends up small at favicon sizes.
 #
 # 16/32/48 in one file: 16 is the tab, 32 is what `app.html` advertises and
 # what most icon scrapers take, 48 covers Windows shortcuts and the
@@ -38,8 +38,8 @@ if [[ ! -f "$SRC" ]]; then
   exit 1
 fi
 
-# `-background none` keeps the corners transparent: the mark is a circle, and
-# a white box behind it looks wrong on a dark browser tab strip.
+# `-background none` keeps the corners transparent: a white box behind the
+# cloud looks wrong on a dark browser tab strip.
 magick -background none "$SRC" -define icon:auto-resize=48,32,16 "$OUT"
 
 # Fail loudly rather than commit another file whose name lies about its

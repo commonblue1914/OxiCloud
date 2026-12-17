@@ -245,19 +245,14 @@
     color: inherit;
 }
 
+/* The colour mark itself (`BrandLogo`), not a tile behind a white glyph:
+   the logo keeps its own blue whatever accent the theme picks. */
 .logo {
-    width: 40px;
-    height: 40px;
-    background: var(--color-sidebar-logo-gradient);
-    border-radius: var(--radius-2xl);
     display: flex;
     align-items: center;
     justify-content: center;
     margin-right: var(--space-3);
-    box-shadow: 0 3px 10px var(--color-sidebar-shadow);
-    transition:
-        transform 0.2s,
-        box-shadow 0.2s;
+    transition: transform 0.2s;
 
     [dir="rtl"] & {
         margin-left: var(--space-3);
@@ -267,15 +262,6 @@
 
 .logo:hover {
     transform: scale(1.05);
-    box-shadow: 0 4px 14px var(--color-sidebar-shadow-lg);
-}
-
-.logo svg {
-    /* 25px (not 22) so the cloud keeps its rendered scale after the viewBox
-       grew 280→320 to stop clipping its left bulge: 25/320 ≈ 22/280. */
-    width: 25px;
-    height: 25px;
-    fill: var(--color-sidebar-text-active);
 }
 
 .app-name {

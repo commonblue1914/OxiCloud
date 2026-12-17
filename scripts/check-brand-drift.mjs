@@ -19,8 +19,11 @@ const sha16 = (s) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 // ── Locked baseline ─────────────────────────────────────────────────────────
 // Update INTENTIONALLY when the brand changes (and only then).
 const LOCK = {
-    logoHash: '7fbd2016e9caeac1', // sha256(frontend/static/logo/logo-plain.svg)[:16]
-    gradient: 'linear-gradient(135deg, #ff5e3a 0%, #ff8a5c 100%)' // --color-logo-gradient
+    // 2026-12-17: the OxiNimbus cloud-with-N mark replaced OxiCloud's cloud,
+    // and the gradient took the mark's own blues (both signed off by the
+    // project owner, who drew the mark and picked the blue).
+    logoHash: 'd3f5cc3dbfc247be', // sha256(frontend/static/logo/logo-plain.svg)[:16]
+    gradient: 'linear-gradient(135deg, #70b6ee 0%, #2c5a87 100%)' // --color-logo-gradient
 };
 
 const logo = readFileSync(join(repo, 'frontend/static/logo/logo-plain.svg'), 'utf8');

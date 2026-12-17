@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="frontend/static/logo/logo-full-dark.svg">
+    <img src="frontend/static/logo/logo-full.svg" alt="OxiNimbus" width="320">
+  </picture>
+</p>
+
 <h1 align="center">OxiNimbus</h1>
 
 <p align="center">

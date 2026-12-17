@@ -31,7 +31,8 @@ Paths are relative to `frontend/src/lib/`. Components with inline
 | --- | --- |
 | `components/AppShell.svelte` | The app frame: sidebar, top bar, bell, user controls, mobile footer. Everything persistent across routes mounts here — including the player, so audio survives navigation. |
 | `components/MobileNav.svelte` | The bottom footer at phone widths: Files · Media · Player · Notifications · Account. Entries are links to routes, never overlays (an overlay has no history entry, so the Android back gesture leaves it open). |
-| `components/BrandMark.svelte` | Cloud glyph + product name. Shared by the sidebar header and the public-share page. |
+| `components/BrandMark.svelte` | The colour mark + product name. Shared by the sidebar header and the public-share page. |
+| `components/BrandLogo.svelte` | The OxiNimbus mark in colour (blue cloud, white N), inline with per-instance gradient ids. The one copy the sidebar, sign-in pages and About dialog draw; static files and Askama pages keep literal copies that `BrandLogo.test.ts` checks. |
 | `components/AppSplash.svelte` | The one "nothing to show yet" screen, full-viewport and centred. Its twin in `app.html` covers the pre-hydration wait. |
 | `components/LoaderMark.svelte` | The brand mark with two dashes orbiting it, for a wait long enough to deserve the logo rather than a bare spinner. |
 | `components/ContentSection.svelte` | The sectioned-page frame: flex-column wrapper + the sticky header (title left, `actions` snippet right). Used by the admin panel and by every My Profile section, which is what keeps the two looking alike. Imports `styles/ported/section.css` itself, so a page cannot render it unstyled. |

@@ -16,7 +16,7 @@
 		<link rel="icon" type="image/svg+xml" href="%sveltekit.assets%/logo/logo-plain.svg" />
 		<link rel="icon" href="%sveltekit.assets%/favicon.ico" sizes="32x32" />
 		<link rel="apple-touch-icon" href="%sveltekit.assets%/logo/apple-touch-icon.png" />
-		<link rel="mask-icon" href="%sveltekit.assets%/logo/logo-plain.svg" color="#ff5e3a" />
+		<link rel="mask-icon" href="%sveltekit.assets%/logo/logo-plain.svg" color="#2c5a87" />
 		<link rel="manifest" href="%sveltekit.assets%/manifest.webmanifest" />
 		<meta name="color-scheme" content="light dark" />
 		<meta name="theme-color" content="#0f172a" />
@@ -110,7 +110,7 @@
 			}
 			.app-splash__dash {
 				fill: none;
-				stroke: var(--color-accent, #ff5e3a);
+				stroke: var(--color-accent, #3474bd);
 				stroke-width: 7;
 				stroke-linecap: round;
 				stroke-dasharray: 12 88;
@@ -140,7 +140,7 @@
 				}
 			}
 			#app-splash__glyph {
-				fill: var(--color-accent, #ff5e3a);
+				fill: var(--color-accent, #3474bd);
 			}
 			@media (prefers-reduced-motion: reduce) {
 				#app-splash__lead,
@@ -202,7 +202,7 @@
 				letter-spacing: -0.01em;
 			}
 			#app-noscript__brand span {
-				color: #ff5e3a;
+				color: #3474bd;
 			}
 			#app-noscript__msg {
 				margin: 0;
@@ -260,7 +260,7 @@
 				<path
 					id="app-splash__glyph"
 					transform="translate(255 227) scale(0.62) translate(-255 -227)"
-					d="M345 310c32 0 58-26 58-58s-26-58-58-58c-6.2 0-12 0.9-17.5 2.7C318 166 289 143 255 143c-34.3 0-63.1 22.6-73 53.7C176.9 195.7 171 195 165 195c-32 0-58 26-58 58s26 58 58 58h180z"
+					d="M164.06 322.04A56.35 56.35 0 1 1 169.14 209.58A86.3 86.3 0 0 1 340.86 209.58A56.35 56.35 0 1 1 345.94 322.04ZM200.08 294.22H226.11V234.67L281.75 294.22H309.56V189.38H283.53V252.86L225.4 189.38H200.08Z"
 				/>
 			</svg>
 		</div>
@@ -273,9 +273,8 @@
 			Inlining is what the bundled surfaces do, for a reason that does not
 			apply here: they paint before the icon bundle. This layer only ever
 			renders when scripting is off, so one cached request costs nothing —
-			and the path data has drifted between those copies and this asset
-			already (different viewBox, and the asset carries a background
-			circle), which is the argument for not making another.
+			and the asset is the square colour mark, a different drawing from
+			the monochrome glyph the splash animates.
 		-->
 		<noscript>
 			<div id="app-noscript">

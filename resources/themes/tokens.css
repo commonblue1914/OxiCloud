@@ -48,26 +48,31 @@
     --color-text-faint2: var(--color-text-faint);
     --color-text-light: var(--color-on-accent);
     --color-text-placeholder: var(--color-text-faint);
-    --color-accent: #ff5e3a;
-    --color-accent-hover: light-dark(#e04520, #ff7a5c);
-    --color-accent-text: light-dark(#cc3a16, #ff8a5c);
+    /* Buttons and links use the logo's blue (OxiNimbus). By day #3474bd
+     * carries white text at 4.8:1. At night a lighter blue, because 75 rules
+     * also use the accent as TEXT on dark surfaces: #5a99d9 matches what
+     * OxiCloud's orange gave there (4.9:1 on the surface, 3:1 under white).
+     * Links that need more use --color-accent-text, 7:1 in both schemes. */
+    --color-accent: light-dark(#3474bd, #5a99d9);
+    --color-accent-hover: light-dark(#2a63a6, #4a86cc);
+    --color-accent-text: light-dark(#245a96, #8fbde9);
     --color-on-accent: #ffffff;
-    --color-focus-ring: #ff5e3a;
-    --color-logo-gradient: linear-gradient(135deg, #ff5e3a 0%, #ff8a5c 100%);
-    --color-accent-gradient: linear-gradient(135deg, #ff5e3a 0%, #ff2d55 100%);
-    --color-accent-shadow: rgba(255, 94, 58, 0.3);
-    --color-accent-ring: light-dark(rgba(255, 94, 58, 0.1), rgba(255, 94, 58, 0.15));
-    --color-accent-tint: light-dark(#fff5f3, #2a1a15);
-    --color-accent-mid: #ff8a5c;
-    --color-accent-shadow-lg: rgba(255, 94, 58, 0.4);
-    --color-accent-bg: rgba(255, 94, 58, 0.06);
-    --color-accent-bg-sm: rgba(255, 94, 58, 0.08);
-    --color-accent-ring-dark: rgba(255, 94, 58, 0.15);
-    --color-accent-ring-strong: rgba(255, 94, 58, 0.2);
-    --color-accent-ring-xl: rgba(255, 94, 58, 0.4);
-    --color-accent-ring-xs: rgba(255, 94, 58, 0.05);
-    --color-accent-glow: rgba(255, 94, 58, 0.2);
-    --color-accent-glow-soft: rgba(255, 94, 58, 0.1);
+    --color-focus-ring: #3a7fc8;
+    --color-logo-gradient: linear-gradient(135deg, #70b6ee 0%, #2c5a87 100%);
+    --color-accent-gradient: linear-gradient(135deg, #3474bd 0%, #2c5a87 100%);
+    --color-accent-shadow: rgba(52, 116, 189, 0.3);
+    --color-accent-ring: light-dark(rgba(52, 116, 189, 0.1), rgba(112, 182, 238, 0.16));
+    --color-accent-tint: light-dark(#f0f6fc, #15243a);
+    --color-accent-mid: #5896cb;
+    --color-accent-shadow-lg: rgba(52, 116, 189, 0.4);
+    --color-accent-bg: rgba(52, 116, 189, 0.06);
+    --color-accent-bg-sm: rgba(52, 116, 189, 0.08);
+    --color-accent-ring-dark: rgba(52, 116, 189, 0.15);
+    --color-accent-ring-strong: rgba(52, 116, 189, 0.2);
+    --color-accent-ring-xl: rgba(52, 116, 189, 0.4);
+    --color-accent-ring-xs: rgba(52, 116, 189, 0.05);
+    --color-accent-glow: rgba(52, 116, 189, 0.2);
+    --color-accent-glow-soft: rgba(52, 116, 189, 0.1);
     --brand-ambient: radial-gradient(55% 50% at 8% 4%, var(--color-accent-glow), transparent 60%),
         radial-gradient(55% 55% at 95% 98%, var(--color-accent-glow), transparent 58%),
         radial-gradient(48% 48% at 88% 12%, var(--color-accent-glow-soft), transparent 55%),
@@ -134,9 +139,9 @@
     --color-overlay-button-hover: rgba(255, 255, 255, 0.22);
     --color-item: var(--color-bg-surface);
     --color-item-hover: var(--color-bg-hover);
-    --color-item-active: light-dark(#f8d2ae, #5a5047);
-    --color-item-selected: light-dark(#fff8f6, #39281a);
-    --color-item-hover-accent: light-dark(#fff0ec, #3d342c);
+    --color-item-active: light-dark(#cfe2f6, #2d4462);
+    --color-item-selected: light-dark(#f3f8fd, #1c2b40);
+    --color-item-hover-accent: light-dark(#eaf3fc, #243449);
     --color-item-hover-blue: light-dark(#f0f8ff, #18293f);
     --color-item-hover-sky: light-dark(#e0f2fe, #103048);
     --color-sidebar-bg-from: light-dark(#2a3042, #0f172a);
@@ -144,7 +149,7 @@
     --color-sidebar-text: rgba(255, 255, 255, 0.65);
     --color-sidebar-text-hover: rgba(255, 255, 255, 0.9);
     --color-sidebar-text-active: #ffffff;
-    --color-sidebar-active-bg: rgba(255, 94, 58, 0.12);
+    --color-sidebar-active-bg: rgba(112, 182, 238, 0.14);
     --color-sidebar-hover-bg: rgba(255, 255, 255, 0.06);
     --color-sidebar-separator: rgba(255, 255, 255, 0.07);
     --color-sidebar-overlay: rgba(0, 0, 0, 0.5);
@@ -153,10 +158,10 @@
     --color-sidebar-storage-text: rgba(255, 255, 255, 0.8);
     --color-sidebar-storage-bar: rgba(255, 255, 255, 0.1);
     --color-sidebar-storage-faint: rgba(255, 255, 255, 0.5);
-    --color-sidebar-logo-gradient: linear-gradient(135deg, #ff5e3a 0%, #ff8a5c 100%);
-    --color-sidebar-progress: linear-gradient(90deg, #ff5e3a 0%, #ff8a5c 100%);
-    --color-sidebar-shadow: rgba(255, 94, 58, 0.35);
-    --color-sidebar-shadow-lg: rgba(255, 94, 58, 0.45);
+    --color-sidebar-logo-gradient: linear-gradient(135deg, #70b6ee 0%, #2c5a87 100%);
+    --color-sidebar-progress: linear-gradient(90deg, #3474bd 0%, #70b6ee 100%);
+    --color-sidebar-shadow: rgba(52, 116, 189, 0.35);
+    --color-sidebar-shadow-lg: rgba(52, 116, 189, 0.45);
     --color-cal-1: #d36868;
     --color-cal-2: #d3a268;
     --color-cal-3: #c9d368;
@@ -253,8 +258,8 @@
     --color-content-muted: #888;
     --color-content-bg-warn: light-dark(#ffeaa7, #3d2e00);
     --color-content-bg-warn-dark: light-dark(#fdcb6e, #5a4200);
-    --color-user-menu-header-bg: linear-gradient(135deg, light-dark(#fef5f3, #1a2332) 0%, light-dark(#fdf2f8, #1e2940) 100%);
-    --color-user-menu-header-border: light-dark(#fce7e1, #3a2520);
+    --color-user-menu-header-bg: linear-gradient(135deg, light-dark(#f2f7fd, #1a2332) 0%, light-dark(#eef4fb, #1e2940) 100%);
+    --color-user-menu-header-border: light-dark(#dbe8f6, #24344a);
     --color-share-link-text: var(--color-info-text);
     --color-share-link-hover: var(--color-info-text);
     --color-share-remove-text: #b71c1c;
@@ -266,8 +271,8 @@
     --color-star-text: #fbbf24;
     --color-star-text-hover: #f59e0b;
     --color-star-active: #d97706;
-    --color-card-drop-tint: rgba(230, 126, 34, 0.08);
-    --color-card-drop-border: #e67e22;
+    --color-card-drop-tint: var(--color-accent-bg-sm);
+    --color-card-drop-border: var(--color-accent);
     --color-neutral-warm-bg: #f5f0eb;
     --color-neutral-warm-text: #8d6e63;
     --color-neutral-bg: #f1f3f5;
@@ -290,7 +295,7 @@
     --color-black: #000000;
     --color-info-border-light: #90cdf4;
     --color-notification-error-ring: rgba(255, 59, 48, 0.1);
-    --color-accent-second: #ff2d55;
+    --color-accent-second: #2c5a87;
     --color-warning-ring-xs: rgba(255, 193, 7, 0.05);
     --color-avatar-gradient: linear-gradient(135deg, #3b82f6, #6366f1);
     --color-text-navy: #1a1a2e;
@@ -299,7 +304,7 @@
     --color-dark-mid: #475569;
     --color-role-admin-dark-bg: #1e3a5f;
     --color-photo-check-border: rgba(255, 255, 255, 0.8);
-    --color-accent-shadow-sm: rgba(255, 94, 58, 0.25);
+    --color-accent-shadow-sm: rgba(52, 116, 189, 0.25);
     --color-warning-bg-faint: #fffbeb;
     --color-storage-fill-green: linear-gradient(90deg, #059669, #10b981);
     --color-storage-fill-orange: linear-gradient(90deg, #d97706, #f59e0b);
