@@ -764,7 +764,7 @@
 </script>
 
 <svelte:head>
-	<title>{t('app.title', 'OxiCloud')}</title>
+	<title>{t('app.title', 'OxiNimbus')}</title>
 </svelte:head>
 
 {#if willRedirect}
@@ -816,7 +816,7 @@
 						/>
 					</svg>
 				</div>
-				<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Cloud</div>
+				<div class="auth-logo-text"><span class="brand-oxi">Oxi</span>Nimbus</div>
 			</div>
 
 			<!-- Form paints immediately alongside the logo — the onMount

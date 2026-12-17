@@ -68,6 +68,35 @@ the 10k target. Privacy is a direction with a stated endpoint.
 
 Where two conflict, resilience and security win, and the cost is documented.
 
+# Name — OxiNimbus outside, `oxicloud` inside
+
+This repository is **OxiNimbus**, a fork of OxiCloud. Everything a person
+reads says OxiNimbus: web app strings and every locale, emails and alert
+subjects, pages the server renders, the Nextcloud `productname` and
+theming name, the Basic realm, the OpenAPI and AsyncAPI titles, the
+iCalendar `PRODID`, the startup line, the Docker image title and README.
+
+Internal identifiers keep the upstream name, so existing installs, their
+configuration and upstream merges keep working: `OXICLOUD_*` settings, the
+`oxicloud` crate and binary, database, role and schema names, cookies,
+`oxi-*` localStorage keys, `X-OxiCloud-*` headers (wire contract), the
+`oxicloud:` scope prefix, log targets, the Helm chart and Compose service.
+Code comments and engineering docs (`docs/plan/`, `docs/architecture/`)
+may keep saying OxiCloud. **Never edit a migration to rename anything** —
+sqlx checksums applied migrations and refuses to boot on a change.
+
+Credit is not optional: `LICENSE` keeps OxiCloud's copyright notice, and
+the About dialog (`user_menu.based_on`) and README say OxiNimbus is based
+on OxiCloud, which is a trademark of the OxiCloud project.
+
+After pulling from upstream, rename the new strings a person reads:
+`git grep -n 'OxiCloud' -- frontend/src frontend/static templates src`.
+Pins that fail when the old name comes back: `frontend/src/lib/i18n/brand.test.ts`
+(locales), `tests/api/nc_status_capabilities.hurl` (Nextcloud product
+name) and `tests/api/nc_auth_failures.hurl` (realm). The `docs/` site is
+still upstream's text and points at upstream's images and binaries; it is
+renamed once OxiNimbus publishes its own.
+
 # Architecture
 
 This project is split into two parts:

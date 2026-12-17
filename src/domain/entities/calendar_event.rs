@@ -1065,7 +1065,7 @@ impl CalendarEvent {
             // stored `ical_data` per row is self-describing (RFC 5545
             // §3.4 mandates VERSION + PRODID on any exported body).
             let wrapped = format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n{vtimezones}{block}END:VCALENDAR\r\n",
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n{vtimezones}{block}END:VCALENDAR\r\n",
             );
             out.push(Self::from_ical(calendar_id, wrapped)?);
         }

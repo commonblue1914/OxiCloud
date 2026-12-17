@@ -316,7 +316,7 @@ fn build_event_ical(
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
         "VERSION:2.0".to_string(),
-        "PRODID:-//OxiCloud//NONSGML Calendar//EN".to_string(),
+        "PRODID:-//OxiNimbus//NONSGML Calendar//EN".to_string(),
         "CALSCALE:GREGORIAN".to_string(),
         "BEGIN:VEVENT".to_string(),
     ];
@@ -516,7 +516,7 @@ fn merge_event_ical(
     let merged = rewrite_vevent_block(block, uid, body, keep_existing_times, timezone)?;
 
     let mut out = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n",
     );
     for timezone in &components.vtimezones {
         out.push_str(timezone);
@@ -1118,7 +1118,7 @@ mod tests {
     fn stored_rich_event() -> &'static str {
         "BEGIN:VCALENDAR\r\n\
          VERSION:2.0\r\n\
-         PRODID:-//OxiCloud//NONSGML Calendar//EN\r\n\
+         PRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n\
          BEGIN:VEVENT\r\n\
          UID:abc@oxicloud\r\n\
          DTSTAMP:20261101T120000Z\r\n\

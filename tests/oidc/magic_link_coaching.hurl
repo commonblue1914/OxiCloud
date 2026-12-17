@@ -18,7 +18,7 @@
 #
 #   Row 2 — OIDC-federated user:
 #     Same uniform 200; captured email's subject is
-#     "Sign in to OxiCloud via SSO". No login token is minted.
+#     "Sign in to OxiNimbus via SSO". No login token is minted.
 #
 # Why this matters: pre-feat/registration the deployment-wide
 # OIDC-master rule hard-disabled `magic_link_login_allowed` whenever
@@ -87,7 +87,7 @@ Authorization: Bearer {{admin_token}}
 HTTP 200
 [Asserts]
 jsonpath "$.to"      == "pwuser-coaching@oxicloud.local"
-jsonpath "$.subject" == "Use your password to sign in to OxiCloud"
+jsonpath "$.subject" == "Use your password to sign in to OxiNimbus"
 # Body names the method the user should use. The exact phrase is
 # load-bearing: the FE translators work from the English copy, and
 # a regression that quietly changed the method-name token (e.g. to
@@ -119,7 +119,7 @@ Authorization: Bearer {{admin_token}}
 HTTP 200
 [Asserts]
 jsonpath "$.to"      == "oidc@example.com"
-jsonpath "$.subject" == "Sign in to OxiCloud via SSO"
+jsonpath "$.subject" == "Sign in to OxiNimbus via SSO"
 # Body names SSO + the user action. Same stronger-phrase pattern
 # as Row 1 — "SSO" alone would still match if the body collapsed
 # into a boilerplate error mentioning SSO; the exact phrase pins
@@ -169,10 +169,10 @@ HTTP 200
 [Asserts]
 jsonpath "$.to"      == "external-coaching@oxicloud.local"
 # Login-link email subject — distinct from the two coaching subjects
-# ("Use your password...", "Sign in to OxiCloud via SSO"). Pin the
+# ("Use your password...", "Sign in to OxiNimbus via SSO"). Pin the
 # full English subject so a regression swapping the templates for
 # the external case trips here.
-jsonpath "$.subject" == "Sign in to OxiCloud"
+jsonpath "$.subject" == "Sign in to OxiNimbus"
 # The body carries a real magic-link token path — the opposite of
 # the coaching rows, which deliberately omit any `/magic/v1/` URL.
 jsonpath "$.text_body" contains "/magic/v1/"

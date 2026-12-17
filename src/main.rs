@@ -285,7 +285,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!(
-                    "OxiCloud v{} (branch={} commit={})",
+                    "OxiNimbus v{} (branch={} commit={})",
                     env!("OXICLOUD_VERSION"),
                     env!("GIT_BRANCH"),
                     env!("GIT_HASH"),
@@ -390,7 +390,7 @@ fn load_config_file(path: &str) -> Result<(), Box<dyn std::error::Error>> {
 /// listing all 80+ env knobs here would rot every release.
 fn print_help() {
     println!(
-        "OxiCloud v{} (branch={} commit={})",
+        "OxiNimbus v{} (branch={} commit={})",
         env!("OXICLOUD_VERSION"),
         env!("GIT_BRANCH"),
         env!("GIT_HASH"),
@@ -645,7 +645,7 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
     oxicloud::interfaces::middleware::trusted_proxy::log_config();
 
     tracing::info!(
-        "OxiCloud v{} | branch={} commit={}",
+        "OxiNimbus v{} | branch={} commit={}",
         env!("OXICLOUD_VERSION"),
         env!("GIT_BRANCH"),
         env!("GIT_HASH")
@@ -1673,7 +1673,7 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
         );
     }
 
-    tracing::info!("Starting OxiCloud server on http://{}", addr);
+    tracing::info!("Starting OxiNimbus server on http://{}", addr);
 
     // Opt-in Prometheus `/metrics` exporter on a separate listener.
     // Installs the recorder BEFORE the main listener starts serving so

@@ -175,11 +175,10 @@ ARG OXICLOUD_VERSION=""
 # display the image's version; matches the string the binary
 # self-reports via `oxicloud --version` and the value stamped into
 # the OpenAPI / AsyncAPI spec `info.version` fields.
-LABEL org.opencontainers.image.title="OxiCloud" \
+LABEL org.opencontainers.image.title="OxiNimbus" \
       org.opencontainers.image.description="Ultra-fast, secure & lightweight self-hosted cloud storage built in Rust" \
-      org.opencontainers.image.url="https://github.com/DioCrafts/OxiCloud" \
-      org.opencontainers.image.source="https://github.com/DioCrafts/OxiCloud" \
-      org.opencontainers.image.vendor="DioCrafts" \
+      org.opencontainers.image.url="https://github.com/commonblue1914/OxiCloud" \
+      org.opencontainers.image.source="https://github.com/commonblue1914/OxiCloud" \
       org.opencontainers.image.version="${OXICLOUD_VERSION}" \
       org.opencontainers.image.licenses="MIT"
 

@@ -41,8 +41,15 @@
 					/>
 				</svg>
 			</div>
-			<h2 id="about-modal-title" class="about-modal__title">OxiCloud</h2>
+			<h2 id="about-modal-title" class="about-modal__title">OxiNimbus</h2>
 			<div class="about-modal__version">{appVersion || 'v…'}</div>
+			<!-- OxiNimbus is a fork of OxiCloud (MIT). The credit stays visible
+			     here and in README.md; LICENSE keeps OxiCloud's copyright notice. -->
+			<p class="about-modal__credit" data-testid="appshell-about-upstream">
+				<a href="https://github.com/AtalayaLabs/OxiCloud" target="_blank" rel="noopener">
+					{t('user_menu.based_on', 'Based on OxiCloud')}
+				</a>
+			</p>
 			<p class="about-modal__desc">
 				{t(
 					'user_menu.about_description',
@@ -58,7 +65,7 @@
 			<div class="about-modal__links">
 				<a
 					class="about-modal__link"
-					href="https://github.com/AtalayaLabs/OxiCloud/"
+					href="https://github.com/commonblue1914/OxiCloud/"
 					target="_blank"
 					rel="noopener"
 					data-testid="appshell-about-github-link"
@@ -67,7 +74,7 @@
 				</a>
 				<a
 					class="about-modal__link"
-					href="https://github.com/AtalayaLabs/OxiCloud/blob/main/LICENSE"
+					href="https://github.com/commonblue1914/OxiCloud/blob/main/LICENSE"
 					target="_blank"
 					rel="noopener"
 					data-testid="appshell-about-license-link"
@@ -137,6 +144,15 @@
 
 	.about-modal__version {
 		font-size: var(--text-sm);
+		color: var(--color-text-muted);
+	}
+
+	.about-modal__credit {
+		margin: 0;
+		font-size: var(--text-sm);
+	}
+
+	.about-modal__credit a {
 		color: var(--color-text-muted);
 	}
 

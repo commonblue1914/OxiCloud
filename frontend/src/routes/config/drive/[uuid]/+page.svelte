@@ -414,7 +414,7 @@
 			<p class="muted">
 				{t(
 					'drive.policies_help',
-					"Rules an OxiCloud admin has set for this drive. Only admins can change them; you're seeing the current state."
+					"Rules an OxiNimbus admin has set for this drive. Only admins can change them; you're seeing the current state."
 				)}
 			</p>
 			<!-- No `compareTo` here, deliberately.

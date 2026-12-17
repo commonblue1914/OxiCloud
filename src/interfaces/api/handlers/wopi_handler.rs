@@ -847,7 +847,7 @@ async fn host_page(
 <html>
 <head>
     <meta charset="utf-8">
-    <title>{safe_name} - OxiCloud Editor</title>
+    <title>{safe_name} - OxiNimbus Editor</title>
     <style nonce="{nonce}">
         body {{ margin: 0; overflow: hidden; }}
         iframe {{ width: 100%; height: 100vh; border: none; }}

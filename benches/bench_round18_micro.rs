@@ -252,7 +252,7 @@ fn apply_after(base: &str, ops: &[Op]) -> String {
 /// `UpdateEventDto`.
 fn base_body() -> String {
     let mut b = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n\
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n\
          BEGIN:VEVENT\r\nUID:evt-round18@oxicloud.test\r\nDTSTAMP:20260101T100000Z\r\n\
          DTSTART:20260101T120000Z\r\nDTEND:20260101T130000Z\r\n\
          SUMMARY:Original quarterly planning sync\r\n\

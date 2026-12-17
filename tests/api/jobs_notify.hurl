@@ -125,7 +125,7 @@ HTTP 200
 first_alert_at: jsonpath "$.captured_at"
 [Asserts]
 jsonpath "$.to"      == "jobs-alert@oxicloud.local"
-jsonpath "$.subject" == "[OxiCloud] data_loss: selftest_finding (1) in notify_selftest"
+jsonpath "$.subject" == "[OxiNimbus] data_loss: selftest_finding (1) in notify_selftest"
 # Self-contained body: the panel is not open where mail is read.
 jsonpath "$.text_body" contains "notify_selftest"
 jsonpath "$.text_body" contains "selftest_finding"
@@ -202,7 +202,7 @@ HTTP 200
 [Captures]
 cleared_alert_at: jsonpath "$.captured_at"
 [Asserts]
-jsonpath "$.subject" == "[OxiCloud] resolved: selftest_finding in notify_selftest"
+jsonpath "$.subject" == "[OxiNimbus] resolved: selftest_finding in notify_selftest"
 jsonpath "$.text_body" contains "no longer reported"
 # A resolution is not a count of zero findings.
 jsonpath "$.text_body" not contains "0 data_loss"
@@ -288,7 +288,7 @@ HTTP 200
 [Captures]
 drift_alert_at: jsonpath "$.captured_at"
 [Asserts]
-jsonpath "$.subject" == "[OxiCloud] inconsistent: selftest_drift (1) in notify_selftest"
+jsonpath "$.subject" == "[OxiNimbus] inconsistent: selftest_drift (1) in notify_selftest"
 jsonpath "$.captured_at" != "{{cleared_alert_at}}"
 
 
@@ -318,7 +318,7 @@ HTTP 200
 [Captures]
 cleared_drift_at: jsonpath "$.captured_at"
 [Asserts]
-jsonpath "$.subject" == "[OxiCloud] resolved: selftest_drift in notify_selftest"
+jsonpath "$.subject" == "[OxiNimbus] resolved: selftest_drift in notify_selftest"
 jsonpath "$.captured_at" != "{{drift_alert_at}}"
 
 
@@ -384,7 +384,7 @@ stall_alert_at: jsonpath "$.captured_at"
 # nothing was found. The first live alert read "1 anomaly finding(s) of
 # kind backend_unavailable", which sends an operator looking for a
 # finding that does not exist.
-jsonpath "$.subject" == "[OxiCloud] stopped: selftest_stall in notify_selftest"
+jsonpath "$.subject" == "[OxiNimbus] stopped: selftest_stall in notify_selftest"
 jsonpath "$.text_body" contains "stopped early"
 jsonpath "$.text_body" contains "resumes from where it stopped"
 jsonpath "$.text_body" not contains "finding(s)"
@@ -448,7 +448,7 @@ Authorization: Bearer {{admin_token}}
 
 HTTP 200
 [Asserts]
-jsonpath "$.subject" == "[OxiCloud] recovered: selftest_stall in notify_selftest"
+jsonpath "$.subject" == "[OxiNimbus] recovered: selftest_stall in notify_selftest"
 jsonpath "$.text_body" contains "is running again"
 jsonpath "$.captured_at" != "{{stall_alert_at}}"
 

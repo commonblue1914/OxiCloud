@@ -28,7 +28,8 @@
 	});
 </script>
 
-<svelte:head><title>{t('nextcloud.success_title', 'Access granted')} · OxiCloud</title></svelte:head
+<svelte:head
+	><title>{t('nextcloud.success_title', 'Access granted')} · OxiNimbus</title></svelte:head
 >
 
 <main class="nc-status">

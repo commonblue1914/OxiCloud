@@ -321,7 +321,8 @@
 	});
 </script>
 
-<svelte:head><title>{meta?.item_name ?? t('share.title', 'Shared')} · OxiCloud</title></svelte:head>
+<svelte:head><title>{meta?.item_name ?? t('share.title', 'Shared')} · OxiNimbus</title></svelte:head
+>
 <svelte:window onpopstate={onPopState} />
 
 <!--

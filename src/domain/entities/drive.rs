@@ -602,7 +602,7 @@ impl DrivePolicies {
         );
         Err(DomainError::operation_not_supported(
             "Drive",
-            "This drive's Owner membership is locked — only OxiCloud admin can change owners.",
+            "This drive's Owner membership is locked — only OxiNimbus admin can change owners.",
         ))
     }
 

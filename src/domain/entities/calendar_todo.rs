@@ -293,7 +293,7 @@ impl CalendarTodo {
             // row is a self-describing VCALENDAR (VERSION + PRODID +
             // the body's VTIMEZONEs + the single VTODO).
             let wrapped = format!(
-                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiCloud//NONSGML Calendar//EN\r\n{vtimezones}{block}END:VCALENDAR\r\n",
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OxiNimbus//NONSGML Calendar//EN\r\n{vtimezones}{block}END:VCALENDAR\r\n",
             );
             out.push(Self::from_ical(calendar_id, wrapped)?);
         }

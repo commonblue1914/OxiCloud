@@ -55,7 +55,7 @@ ap_id:       jsonpath "$.id"
 
 # ─────────────────────────────────────────────────────────────
 # P1 — PROPFIND without any Authorization header
-#      → 401 with `WWW-Authenticate: Basic realm="OxiCloud"`.
+#      → 401 with `WWW-Authenticate: Basic realm="OxiNimbus"`.
 #      NC desktop relies on this challenge to know it should
 #      offer credentials at all.
 # ─────────────────────────────────────────────────────────────
@@ -64,10 +64,14 @@ PROPFIND {{base_url}}/remote.php/dav/files/{{username}}/
 HTTP 401
 [Asserts]
 header "WWW-Authenticate" contains "Basic"
+# The realm is the product name a browser or OS shows in its sign-in
+# prompt. Pinned since the fork took the name OxiNimbus, so an upstream
+# merge cannot bring "OxiCloud" back into that prompt unnoticed.
+header "WWW-Authenticate" contains "realm=\"OxiNimbus\""
 
 
 # ─────────────────────────────────────────────────────────────
-# P2 — Wrong password against a real user
+# P2— Wrong password against a real user
 #      → 401 with the same WWW-Authenticate challenge.
 #      Anti-enumeration: response shape identical whether the
 #      user exists or not.
