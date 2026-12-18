@@ -201,6 +201,8 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         handlers::share_handler::upload_to_drop,
         handlers::link_policy_handler::get_link_policy,
         handlers::link_policy_handler::set_link_policy,
+        handlers::ocr_setting_handler::get_ocr_setting,
+        handlers::ocr_setting_handler::set_ocr_setting,
         // Favorites handlers (free functions)
         handlers::favorites_handler::list_favorites_resources,
         handlers::favorites_handler::add_favorite,
@@ -613,6 +615,8 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             crate::application::dtos::tenant_quota_dto::SetTenantQuotaDto,
             crate::application::dtos::tenant_quota_dto::TenantStorageDto,
             crate::application::dtos::link_policy_dto::LinkPolicyDto,
+            crate::application::dtos::ocr_setting_dto::OcrSettingDto,
+            crate::application::dtos::ocr_setting_dto::SetOcrSettingDto,
             handlers::tus_admin_handler::UnfinishedUploadDto,
             handlers::tus_admin_handler::UnfinishedUploadListDto,
             handlers::tus_admin_handler::ExpiredUploadsClearedDto,

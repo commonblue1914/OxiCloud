@@ -4625,6 +4625,102 @@
         }
       }
     },
+    "/api/admin/tenant/ocr": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "get_ocr_setting",
+        "responses": {
+          "200": {
+            "description": "This organization's OCR switch (the default for the server's mode if never set), and whether the server has OCR",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OcrSettingDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      },
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "set_ocr_setting",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetOcrSettingDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Switch set. On: new files go to OCR and existing ones are queued for it. Off: nothing more is sent; text already extracted stays searchable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OcrSettingDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-oxicloud-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
     "/api/admin/tenant/storage": {
       "get": {
         "tags": [
@@ -25180,6 +25276,24 @@
           }
         }
       },
+      "OcrSettingDto": {
+        "type": "object",
+        "description": "Whether this organization's files go to the server's OCR extractor.",
+        "required": [
+          "enabled",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Whether the server has an OCR extractor (`OXICLOUD_CONTENT_EXTRACTOR=tika`).\nWithout one, `enabled` is kept but nothing is sent anywhere."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "The organization's own switch. Off by default on a multi-tenant\nserver, on by default on a single-tenant one."
+          }
+        }
+      },
       "OidcAuthDto": {
         "type": "object",
         "description": "OIDC / SSO block within [`AuthDto`]. Carries the enablement\nflag plus a list of configured providers. Today OxiCloud\nsupports one OIDC provider per deployment, so `providers` is\neither a one-element list or empty — but the array shape is\nfuture-proof for the planned multi-provider work (one deployment\nfederating multiple IdPs) and lets the FE loop over providers\nwithout an array-vs-scalar refactor later.\n\nDeployment-wide policies (`enabled`, `auto_redirect`) stay on\nthe sub-object top; per-provider identity (`issuer`,\n`provider_name`, `authorize_endpoint`) lives inside each\n[`OidcProviderDto`].",
@@ -27756,6 +27870,19 @@
             }
           }
         }
+      },
+      "SetOcrSettingDto": {
+        "type": "object",
+        "description": "Turn OCR on or off for the caller's organization.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
       },
       "SetTenantQuotaDto": {
         "type": "object",

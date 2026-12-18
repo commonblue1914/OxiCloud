@@ -68,6 +68,15 @@ pub const INDEX_SCHEMA_VERSION: &str = "3";
 /// change ([`INDEX_SCHEMA_VERSION`]) re-indexes from the cached text.
 pub const EXTRACTOR_VERSION: &str = "rust-native-1";
 
+/// The same record for text the OCR extractor (Apache Tika) produced
+/// (M3 phase B). Kept apart from [`EXTRACTOR_VERSION`] so that switching
+/// OCR on re-reads only what the built-in extractor found no text in, and
+/// so that a Tika verdict ("no text", "failed") is never mistaken for the
+/// built-in one: the built-in "no text" on a scanned PDF is exactly what
+/// sends it to Tika. Bump it when the Tika request or the parsing of its
+/// answer changes what text comes out.
+pub const TIKA_EXTRACTOR_VERSION: &str = "tika-1";
+
 /// Marker file inside the index directory carrying the schema version.
 const META_FILE: &str = "oxicloud-index.version";
 

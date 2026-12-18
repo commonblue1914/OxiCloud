@@ -161,6 +161,64 @@ pub fn supports_creation_date(name: &str, mime: &str) -> bool {
     classify(name, mime).is_some_and(DocumentFormat::carries_creation_date)
 }
 
+/// MIME types an OCR-capable extractor (Apache Tika with Tesseract) reads
+/// and the built-in one does not: raster images Tesseract takes, legacy
+/// Office, RTF, mail and EPUB.
+const OCR_ONLY_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/tiff",
+    "image/bmp",
+    "image/gif",
+    "image/webp",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.ms-outlook",
+    "application/rtf",
+    "message/rfc822",
+    "application/epub+zip",
+];
+
+/// The same set by extension, for the generic-MIME case.
+const OCR_ONLY_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp", "doc", "dot", "xls", "xlt", "ppt",
+    "pot", "pps", "msg", "rtf", "eml", "epub",
+];
+
+/// Whether this file is worth sending to the OCR extractor (Tika) when an
+/// organization has it on.
+///
+/// Two groups, and the worker treats them differently
+/// (`content_index_worker`):
+/// * formats the built-in reader does not read at all (images, legacy
+///   Office, mail): Tika is their only reader;
+/// * documents the built-in reader does read but which can hold only
+///   pictures of text (a scanned PDF, a Word file of pasted scans): Tika
+///   reads them only when the built-in reader found no text or failed.
+///
+/// Plain text is in neither: there is nothing in it for OCR to find.
+/// Video, audio and archives are left out on purpose: Tika would return
+/// only their metadata (or, for an archive, unpack it), at real cost.
+pub fn ocr_candidate(name: &str, mime: &str) -> bool {
+    match classify(name, mime) {
+        Some(DocumentFormat::Plain) => false,
+        Some(_) => true,
+        None => {
+            let mime = mime
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase();
+            OCR_ONLY_MIMES.contains(&mime.as_str())
+                || ((mime.is_empty() || mime == "application/octet-stream")
+                    && extension_of(name)
+                        .is_some_and(|ext| OCR_ONLY_EXTENSIONS.contains(&ext.as_str())))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,6 +261,49 @@ mod tests {
         // Neither gate opens for content with no document shape at all.
         assert!(!supports_text("photo.jpg", "image/jpeg"));
         assert!(!supports_creation_date("photo.jpg", "image/jpeg"));
+    }
+
+    /// What goes to OCR when an organization turns it on: pictures and
+    /// documents that can hold pictures of text, never plain text, video,
+    /// audio or archives (Tika would return metadata only, or unpack the
+    /// archive). A generic MIME falls back to the extension, as for text.
+    #[test]
+    fn ocr_candidates_are_pictures_and_documents_only() {
+        for (name, mime) in [
+            ("scan.png", "image/png"),
+            ("photo.jpg", "image/jpeg"),
+            ("fax.tiff", "image/tiff"),
+            ("scan.pdf", "application/pdf"),
+            (
+                "pasted.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("old.doc", "application/msword"),
+            ("mail.eml", "message/rfc822"),
+            ("scan.jpg", "application/octet-stream"),
+            ("old.xls", ""),
+        ] {
+            assert!(
+                ocr_candidate(name, mime),
+                "{name} ({mime}) should go to OCR"
+            );
+        }
+        for (name, mime) in [
+            ("notes.txt", "text/plain"),
+            ("clip.mp4", "video/mp4"),
+            ("song.mp3", "audio/mpeg"),
+            ("bundle.zip", "application/zip"),
+            ("photo.heic", "image/heic"),
+            ("drawing.svg", "image/svg+xml"),
+            ("mystery.bin", "application/octet-stream"),
+            // A real MIME claim is not second-guessed by the name.
+            ("video.png", "video/mp4"),
+        ] {
+            assert!(
+                !ocr_candidate(name, mime),
+                "{name} ({mime}) must not go to OCR"
+            );
+        }
     }
 
     /// The OOXML trio share one date location while keeping separate

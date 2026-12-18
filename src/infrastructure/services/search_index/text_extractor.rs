@@ -74,7 +74,7 @@ pub fn extract(name: &str, mime: &str, bytes: &[u8], max_text_bytes: usize) -> E
 
 /// Collapse whitespace runs and cap at `max_bytes` (on a char boundary).
 /// Normalization keeps the index lean and makes stored previews readable.
-fn normalize_and_cap(text: &str, max_bytes: usize) -> String {
+pub(crate) fn normalize_and_cap(text: &str, max_bytes: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max_bytes));
     for word in text.split_whitespace() {
         if out.len() + word.len() + 1 > max_bytes {

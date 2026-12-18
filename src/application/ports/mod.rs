@@ -25,6 +25,7 @@ pub mod link_policy_ports;
 pub mod message_bus_ports;
 pub mod music_ports;
 pub mod notification_sink_ports;
+pub mod ocr_setting_ports;
 pub mod opaque_ports;
 pub mod outbound;
 pub mod owner_departure_ports;
