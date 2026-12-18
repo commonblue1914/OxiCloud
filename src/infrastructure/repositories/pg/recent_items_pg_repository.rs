@@ -12,6 +12,37 @@ use crate::application::ports::recent_ports::RecentItemsRepositoryPort;
 use crate::common::errors::{DomainError, ErrorKind, Result};
 use crate::domain::services::authorization::ResourceKind;
 
+/// Trim user `$1`'s recent list to its newest `$2` rows, unless another
+/// prune for the same user is in flight.
+///
+/// Every upload and first access records a recent row and then prunes, from
+/// a spawned task on the user pool (`RecentRecordingHook`). Two prunes of
+/// one user delete overlapping rows in their own order, so they wait for
+/// each other and deadlock. That cost nothing while one user's uploads into
+/// a folder queued behind the folder's row lock (migration
+/// 20261217180000). Without that lock, 16 parallel uploads by one user made
+/// prunes wait up to the statement timeout and deadlock, holding pool
+/// connections that uploads and downloads then queued for: 2 files/s with
+/// errors in the Dec 2026 benchmark.
+///
+/// The prune is a soft cap, so a second prune does not need to run: the
+/// one in flight trims the list, and any row it did not see is trimmed by
+/// the next. `pg_try_advisory_xact_lock` admits one prune per user and
+/// lets the others return at once, deleting nothing. The scalar subquery is
+/// evaluated once, before any row is read, and the lock is released when
+/// the statement's transaction ends.
+const PRUNE_SQL: &str = r#"
+    DELETE FROM auth.user_recent_files
+     WHERE (SELECT pg_try_advisory_xact_lock(
+                hashtextextended('oxicloud.recent.prune:' || $1::text, 0)))
+       AND id IN (
+           SELECT id FROM auth.user_recent_files
+            WHERE user_id = $1
+            ORDER BY accessed_at DESC
+           OFFSET $2
+       )
+"#;
+
 /// PostgreSQL implementation of the recent items persistence port.
 pub struct RecentItemsPgRepository {
     db_pool: Arc<PgPool>,
@@ -186,29 +217,19 @@ impl RecentItemsRepositoryPort for RecentItemsPgRepository {
     }
 
     async fn prune(&self, user_id: Uuid, max_items: i32) -> Result<()> {
-        sqlx::query(
-            r#"
-            DELETE FROM auth.user_recent_files
-            WHERE id IN (
-                SELECT id FROM auth.user_recent_files
-                WHERE user_id = $1
-                ORDER BY accessed_at DESC
-                OFFSET $2
-            )
-            "#,
-        )
-        .bind(user_id)
-        .bind(max_items)
-        .execute(&*self.db_pool)
-        .await
-        .map_err(|e| {
-            error!("Database error pruning old recent items: {}", e);
-            DomainError::new(
-                ErrorKind::InternalError,
-                "RecentItems",
-                format!("Failed to prune recent items: {}", e),
-            )
-        })?;
+        sqlx::query(PRUNE_SQL)
+            .bind(user_id)
+            .bind(max_items)
+            .execute(&*self.db_pool)
+            .await
+            .map_err(|e| {
+                error!("Database error pruning old recent items: {}", e);
+                DomainError::new(
+                    ErrorKind::InternalError,
+                    "RecentItems",
+                    format!("Failed to prune recent items: {}", e),
+                )
+            })?;
 
         Ok(())
     }
@@ -568,5 +589,105 @@ LIMIT $6"
             .collect();
 
         Ok(result)
+    }
+}
+
+#[cfg(feature = "integration_tests")]
+// See the other `integration_tests` modules: with the feature on, the lib
+// is also built as a plain dependency of `tests/`, where these helpers
+// look unused.
+#[allow(dead_code, unused_imports)]
+mod prune_contention_tests {
+    //! Regression (Dec 2026 benchmark): once one user's parallel uploads
+    //! stopped queueing on the folder row (migration 20261217180000), their
+    //! recent-list prunes ran concurrently, waited on each other's row
+    //! locks and deadlocked, and starved the pool. A prune must not wait
+    //! for another prune of the same user, and must still trim the list.
+    use super::*;
+    use crate::integration_test_support::test_db_url;
+    use sqlx::postgres::PgPoolOptions;
+    use std::time::Duration;
+
+    const PREFIX: &str = "rust-test-recent-prune-";
+
+    async fn count(pool: &PgPool, user: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM auth.user_recent_files WHERE user_id = $1")
+            .bind(user)
+            .fetch_one(pool)
+            .await
+            .expect("count recent rows")
+    }
+
+    /// `n` recent rows for `user`, a second apart, the newest last.
+    async fn add_rows(pool: &PgPool, user: Uuid, tag: &str, n: i32) {
+        sqlx::query(
+            "INSERT INTO auth.user_recent_files (user_id, item_id, item_type, accessed_at)
+             SELECT $1, $2 || g, 'file', now() - make_interval(secs => $3 - g)
+               FROM generate_series(1, $3) AS g",
+        )
+        .bind(user)
+        .bind(tag)
+        .bind(n)
+        .execute(pool)
+        .await
+        .expect("seed recent rows");
+    }
+
+    #[tokio::test]
+    async fn a_prune_does_not_wait_for_another_prune_of_the_same_user() {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&test_db_url())
+            .await
+            .expect("connect to test DB — run tests/common/spawn-db.sh first");
+        // Leftovers of a run that failed before its cleanup.
+        sqlx::query("DELETE FROM auth.users WHERE username LIKE $1 || '%'")
+            .bind(PREFIX)
+            .execute(&pool)
+            .await
+            .expect("clear leftovers");
+        let name = format!("{PREFIX}{}", &Uuid::new_v4().to_string()[..8]);
+        let user: Uuid = sqlx::query_scalar(
+            "INSERT INTO auth.users (username, email, password_hash, role, active, is_external)
+             VALUES ($1, $1 || '@example.test', NULL, 'user'::auth.userrole, TRUE, FALSE)
+             RETURNING id",
+        )
+        .bind(&name)
+        .fetch_one(&pool)
+        .await
+        .expect("seed user");
+        add_rows(&pool, user, "a", 5).await;
+        let repo = RecentItemsPgRepository::new(Arc::new(pool.clone()));
+
+        // A prune in flight: it has deleted the 3 oldest rows and holds
+        // their locks until it commits.
+        let mut in_flight = pool.begin().await.expect("begin");
+        sqlx::query(PRUNE_SQL)
+            .bind(user)
+            .bind(2)
+            .execute(&mut *in_flight)
+            .await
+            .expect("prune in flight");
+
+        // A second prune of the same user returns at once.
+        let second = tokio::time::timeout(Duration::from_secs(5), repo.prune(user, 2)).await;
+        in_flight.commit().await.expect("commit");
+        let after_both = count(&pool, user).await;
+
+        // With no prune in flight, a prune trims again.
+        add_rows(&pool, user, "b", 3).await;
+        repo.prune(user, 2).await.expect("uncontended prune");
+        let after_third = count(&pool, user).await;
+
+        sqlx::query("DELETE FROM auth.users WHERE id = $1")
+            .bind(user)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+
+        let second = second.expect("the second prune waited for the first one's row locks");
+        second.expect("the second prune failed");
+        assert_eq!(after_both, 2, "the prune in flight trims the list to 2");
+        assert_eq!(after_third, 2, "an uncontended prune trims the list to 2");
     }
 }

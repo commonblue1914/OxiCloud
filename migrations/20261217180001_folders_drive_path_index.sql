@@ -1,0 +1,31 @@
+-- no-transaction
+-- Look a folder up by its path within ONE drive without reading every
+-- folder that shares the path, or every folder of the drive.
+--
+-- `storage.folders.path` is unique only within a drive, and every drive's
+-- root is named `Personal`, so `Personal/Documents` exists once per user.
+-- Every path lookup therefore filters on both columns
+-- (`path = $1 AND drive_id = $2`: the WebDAV resolver, get_folder_by_path,
+-- find_file_by_path), but the two indexes that existed served one column
+-- each: `idx_folders_path` returns the path from every drive (10,001 rows
+-- at 10k users), `idx_folders_drive_id` returns every folder of the drive
+-- (20,004 rows for a 20k-folder drive). The resolver behind each WebDAV
+-- download measured 0.23-0.76 ms with them and 0.07-0.10 ms with this
+-- index, in both plan modes (10,001 drives, 300k files, one 20k-folder
+-- drive; Dec 2026). See `path_resolver_service.rs`.
+--
+-- `idx_folders_path` stays: nothing here depends on dropping it.
+--
+-- Cost: one more btree entry per folder, 56 bytes each in that dataset,
+-- written on folder create and on path rewrites (rename, move), which
+-- already maintain `idx_folders_path`. Built in 42 ms for 60k folders.
+--
+-- Build online: a regular CREATE INDEX would block INSERT/UPDATE/DELETE on
+-- storage.folders for the full build. Keep this as the migration's only
+-- statement: PostgreSQL wraps multiple statements from one simple-query
+-- message in an implicit transaction, where CONCURRENTLY is forbidden. If a
+-- failed build leaves this name INVALID, operators must run
+-- `DROP INDEX CONCURRENTLY storage.idx_folders_drive_path` before retrying;
+-- deliberately omit IF NOT EXISTS so an invalid index is never accepted.
+CREATE INDEX CONCURRENTLY idx_folders_drive_path
+    ON storage.folders (drive_id, path);
