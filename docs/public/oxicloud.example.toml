@@ -76,6 +76,11 @@ enable_video_thumbnails = true
 # e.g. read-only-clients-only or last-write-wins-via-HTTP deployments.
 # See docs/plan/markdown-collab.md.
 # enable_markdown_collab = true
+# OCR add-on: send pictures and scanned PDFs to an Apache Tika server so
+# their text becomes searchable. Off by default; each organization then
+# turns it on for itself. See docs/architecture/content-extraction.md.
+# content_extractor = "tika"
+# tika_url = "http://tika:9998"
 
 [integrations.smtp]
 host = "smtp.example.org"

@@ -4201,6 +4201,22 @@ export type OAuthErrorResponse = {
 };
 
 /**
+ * Whether this organization's files go to the server's OCR extractor.
+ */
+export type OcrSettingDto = {
+    /**
+     * Whether the server has an OCR extractor (`OXICLOUD_CONTENT_EXTRACTOR=tika`).
+     * Without one, `enabled` is kept but nothing is sent anywhere.
+     */
+    available: boolean;
+    /**
+     * The organization's own switch. Off by default on a multi-tenant
+     * server, on by default on a single-tenant one.
+     */
+    enabled: boolean;
+};
+
+/**
  * OIDC / SSO block within [`AuthDto`]. Carries the enablement
  * flag plus a list of configured providers. Today OxiCloud
  * supports one OIDC provider per deployment, so `providers` is
@@ -6248,6 +6264,13 @@ export type SessionsPageDto = {
     limit: number;
     offset: number;
     sessions: Array<SessionSummaryDto>;
+};
+
+/**
+ * Turn OCR on or off for the caller's organization.
+ */
+export type SetOcrSettingDto = {
+    enabled: boolean;
 };
 
 /**
@@ -9824,6 +9847,66 @@ export type SetLinkPolicyResponses = {
 };
 
 export type SetLinkPolicyResponse = SetLinkPolicyResponses[keyof SetLinkPolicyResponses];
+
+export type GetOcrSettingData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/admin/tenant/ocr';
+};
+
+export type GetOcrSettingErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type GetOcrSettingResponses = {
+    /**
+     * This organization's OCR switch (the default for the server's mode if never set), and whether the server has OCR
+     */
+    200: OcrSettingDto;
+};
+
+export type GetOcrSettingResponse = GetOcrSettingResponses[keyof GetOcrSettingResponses];
+
+export type SetOcrSettingData = {
+    body: SetOcrSettingDto;
+    path?: never;
+    query?: never;
+    url: '/api/admin/tenant/ocr';
+};
+
+export type SetOcrSettingErrors = {
+    /**
+     * Malformed body
+     */
+    400: ApiErrorBody;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type SetOcrSettingError = SetOcrSettingErrors[keyof SetOcrSettingErrors];
+
+export type SetOcrSettingResponses = {
+    /**
+     * Switch set. On: new files go to OCR and existing ones are queued for it. Off: nothing more is sent; text already extracted stays searchable
+     */
+    200: OcrSettingDto;
+};
+
+export type SetOcrSettingResponse = SetOcrSettingResponses[keyof SetOcrSettingResponses];
 
 export type GetOwnTenantStorageData = {
     body?: never;

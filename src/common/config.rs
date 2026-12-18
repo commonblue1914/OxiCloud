@@ -3765,6 +3765,46 @@ pub struct ContentSearchConfig {
     /// Hard cap on extracted text per blob fed to the index. Default: 1 MiB.
     /// Env: `OXICLOUD_CONTENT_INDEX_MAX_TEXT_BYTES`.
     pub max_text_bytes: usize,
+    /// Which extractor reads file content. `basic` (the default, as
+    /// OpenCloud's `SEARCH_EXTRACTOR_TYPE`) is the built-in reader alone;
+    /// `tika` adds an Apache Tika server for what the built-in reader
+    /// cannot read: images and scanned PDFs (OCR), legacy Office, mail.
+    /// Env: `OXICLOUD_CONTENT_EXTRACTOR` (`basic` | `tika`).
+    pub extractor: ContentExtractorKind,
+    /// The Tika server. Default `http://127.0.0.1:9998`, as OpenCloud's
+    /// `SEARCH_EXTRACTOR_TIKA_TIKA_URL`. It receives file contents in
+    /// plaintext: keep it on the same host or a private network.
+    /// Env: `OXICLOUD_TIKA_URL`.
+    pub tika_url: String,
+    /// How long one file may take in Tika before it counts as a failure
+    /// of that file (when Tika still answers its version) or as Tika being
+    /// down (when it does not). Default 300 s, OpenCloud's
+    /// `SEARCH_EXTRACTOR_TIKA_TIMEOUT` (v9.3; v9.1.1 had no limit, which
+    /// would let one file stall indexing for every organization here).
+    /// `0` is refused and falls back to the default.
+    /// Env: `OXICLOUD_TIKA_TIMEOUT_SECS`.
+    pub tika_timeout_secs: u64,
+}
+
+/// The content extractor a server runs. See
+/// `docs/architecture/content-extraction.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentExtractorKind {
+    /// Built-in reader only (plain text, PDF text layer, OOXML, ODF).
+    Basic,
+    /// Built-in reader first, Apache Tika for what it cannot read.
+    Tika,
+}
+
+impl ContentExtractorKind {
+    /// `basic` or `tika`, case-insensitive; anything else is `None`.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "basic" => Some(Self::Basic),
+            "tika" => Some(Self::Tika),
+            _ => None,
+        }
+    }
 }
 
 impl Default for ContentSearchConfig {
@@ -3775,7 +3815,19 @@ impl Default for ContentSearchConfig {
             flush_interval_ms: 1500,
             max_extract_file_bytes: 20 * 1024 * 1024,
             max_text_bytes: 1024 * 1024,
+            extractor: ContentExtractorKind::Basic,
+            tika_url: "http://127.0.0.1:9998".to_owned(),
+            tika_timeout_secs: 300,
         }
+    }
+}
+
+impl ContentSearchConfig {
+    /// Whether Tika serves this server: content search on and the `tika`
+    /// extractor chosen. Each organization still decides for itself
+    /// whether its files go to it (`OcrSettingService`).
+    pub fn tika_configured(&self, search_enabled: bool) -> bool {
+        search_enabled && self.enabled && self.extractor == ContentExtractorKind::Tika
     }
 }
 
@@ -5284,6 +5336,25 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.content_search.max_text_bytes = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_CONTENT_EXTRACTOR") {
+            match ContentExtractorKind::parse(&v) {
+                Some(kind) => config.content_search.extractor = kind,
+                None => tracing::warn!(
+                    "OXICLOUD_CONTENT_EXTRACTOR={v:?} is not `basic` or `tika`; using `basic`"
+                ),
+            }
+        }
+        if let Ok(url) = env::var("OXICLOUD_TIKA_URL")
+            && !url.trim().is_empty()
+        {
+            config.content_search.tika_url = url.trim().trim_end_matches('/').to_owned();
+        }
+        if let Ok(v) = env::var("OXICLOUD_TIKA_TIMEOUT_SECS").map(|v| v.parse::<u64>())
+            && let Ok(val) = v
+            && val > 0
+        {
+            config.content_search.tika_timeout_secs = val;
         }
 
         // Search-results cache (byte-bounded)

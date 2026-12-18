@@ -88,6 +88,25 @@ services:
       start_period: 30s
       retries: 3
 
+  # Optional OCR add-on (M3): an Apache Tika server for pictures of text,
+  # scanned PDFs and legacy formats. Off unless started with the profile:
+  #     docker compose --profile ocr up -d
+  # and turned on in `.env`:
+  #     OXICLOUD_CONTENT_EXTRACTOR=tika
+  #     OXICLOUD_TIKA_URL=http://tika:9998
+  # The `-full` image carries Tesseract (OCR). Tika is Apache-2.0 and runs
+  # as its own service; nothing of it is linked into OxiNimbus. It reads
+  # file contents in plaintext, so it has no `ports:` mapping: only the
+  # `oxicloud` service reaches it, over the internal network. Each
+  # organization then decides whether its files use it
+  # (docs/architecture/content-extraction.md).
+  tika:
+    image: apache/tika:4.3.0-full
+    profiles: ["ocr"]
+    restart: always
+    networks:
+      - oxicloud
+
 networks:
   oxicloud:
     driver: bridge

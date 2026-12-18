@@ -77,6 +77,7 @@ src/
 - [Resource Listing API →](/architecture/resource-listing)
 - [Storage Quotas →](/architecture/storage-quotas) — user, drive and tenant quotas; what each counts, and why history never blocks a write
 - [Owner Departure →](/architecture/owner-departure) — what happens to a user's files when an admin deactivates or deletes them: custody, whole-drive handover to a successor, and the quota rule that refuses rather than loses
+- [Content Extraction and OCR →](/architecture/content-extraction) — what reads the text inside files for search, the optional Apache Tika add-on, the per-organization OCR switch, and why a Tika outage is never recorded as "no text"
 - [Public Links and Drops →](/architecture/public-links-and-drops) — tenant-bound link tokens, the per-tenant link policy, link controls, and upload-only drops: what an anonymous visitor can and cannot do, and how an anonymous upload is bounded
 - [File Versions →](/architecture/file-versions) — every content change keeps the replaced bytes as an immutable, tenant-scoped version; restore, retention, and why history counts against quota but never blocks a save
 - [Resumable Uploads and Conflict Handling →](/architecture/resumable-uploads) — tus 1.0.0 at `/api/uploads/tus`: durable offsets, creator-only access, quotas and budgets for unfinished uploads, expiry; and what every upload door does when a name is taken or a file changed (fail, rename, replace, conflicted copy)

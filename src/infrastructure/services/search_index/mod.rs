@@ -13,7 +13,12 @@
 //!   statement triggers on `storage.files`), extracts text once per unique
 //!   blob (BLAKE3-keyed cache in `storage.blob_extracted_text`), and applies
 //!   batched Tantivy mutations. Never touches a request path.
+//! * [`tika_client`] — the optional OCR extractor: an Apache Tika server
+//!   for what [`text_extractor`] cannot read (images, scanned PDFs, legacy
+//!   Office). Off unless `OXICLOUD_CONTENT_EXTRACTOR=tika` and the file's
+//!   organization has it on.
 
 pub mod content_index_worker;
 pub mod tantivy_content_index;
 pub mod text_extractor;
+pub mod tika_client;

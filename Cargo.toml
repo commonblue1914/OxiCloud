@@ -390,6 +390,15 @@ path = "src/bin/dpop-hurl-helper.rs"
 required-features = ["test_utils"]
 
 [[bin]]
+name = "fake-tika"
+path = "src/bin/fake-tika.rs"
+# Test-suite stand-in for an Apache Tika server (OCR, M3 phase B): logs
+# what is sent to it so the multi-tenant gate can prove an organization
+# with OCR off sends nothing, and can be stopped to prove an outage is
+# retried. Same no-ship-in-release status as the hurl helpers.
+required-features = ["test_utils"]
+
+[[bin]]
 name = "load-seed"
 path = "src/bin/load-seed.rs"
 # Test fixture seeder. Gated behind the empty `load_seed_bin` feature so

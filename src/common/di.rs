@@ -1711,6 +1711,49 @@ impl AppServiceFactory {
         }
     }
 
+    /// The OCR extractor (Apache Tika), when the server runs one
+    /// (`OXICLOUD_CONTENT_EXTRACTOR=tika`). Each tenant's switch is read
+    /// through its own `OcrSettingService` on the maintenance pool.
+    fn create_ocr_extractor(
+        &self,
+        maintenance_pool: &Arc<PgPool>,
+    ) -> Option<crate::infrastructure::services::search_index::content_index_worker::OcrExtractor>
+    {
+        let cs = &self.config.content_search;
+        if !cs.tika_configured(self.config.features.enable_search) {
+            return None;
+        }
+        let tika = match crate::infrastructure::services::search_index::tika_client::TikaClient::new(
+            &cs.tika_url,
+            std::time::Duration::from_secs(cs.tika_timeout_secs),
+        ) {
+            Ok(tika) => tika,
+            Err(e) => {
+                tracing::error!("OCR extractor unavailable, content is read without it: {e}");
+                return None;
+            }
+        };
+        tracing::info!(
+            "OCR extractor: Apache Tika (timeout {} s); each organization's switch decides",
+            cs.tika_timeout_secs
+        );
+        Some(
+            crate::infrastructure::services::search_index::content_index_worker::OcrExtractor {
+                tika,
+                setting: Arc::new(
+                    crate::application::services::ocr_setting_service::OcrSettingService::new(
+                        Arc::new(
+                            crate::infrastructure::repositories::pg::ocr_setting_pg_repository::OcrSettingPgRepository::new(
+                                maintenance_pool.clone(),
+                            ),
+                        ),
+                        true,
+                    ),
+                ),
+            },
+        )
+    }
+
     /// Starts the content-index pipeline on the maintenance pool. The
     /// `storage.files` triggers enqueue unconditionally, so when the feature
     /// is off (or the index failed to open) a discard-only janitor keeps the
@@ -1723,15 +1766,18 @@ impl AppServiceFactory {
     ) {
         match content_index {
             Some((index, needs_reseed)) => {
-                ContentIndexWorker::new(
+                let mut worker = ContentIndexWorker::new(
                     maintenance_pool.clone(),
                     core.blob_handler.clone(),
                     index,
                     self.config.content_search.flush_interval_ms,
                     self.config.content_search.max_extract_file_bytes,
                     self.config.content_search.max_text_bytes,
-                )
-                .start(needs_reseed);
+                );
+                if let Some(ocr) = self.create_ocr_extractor(maintenance_pool) {
+                    worker = worker.with_ocr(ocr);
+                }
+                worker.start(needs_reseed);
                 tracing::info!("Content-index worker initialized");
             }
             None => ContentIndexWorker::start_drain_only_janitor(maintenance_pool.clone()),

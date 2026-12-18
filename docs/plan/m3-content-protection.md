@@ -105,7 +105,7 @@ the database gives with row-level security. Deleting a tenant's documents
 is one `delete_term` on `tenant_id`, to be wired in when tenant deletion
 exists.
 
-**Result (built 2026-12-17 on 1ea5fa8, not yet merged).**
+**Result (built 2026-12-17 on 1ea5fa8, merged as PR 10).**
 
 - Index schema version 3 (adds `tenant_id`): an existing index is wiped
   and reseeded once on upgrade; extracted text in
@@ -131,8 +131,9 @@ exists.
 
 ### B — OCR add-on (Tika)
 
-- An extractor port; the built-in extractor stays the default adapter, Tika
-  is the second. `reqwest` is already a dependency: no new crate.
+- The built-in extractor stays the default; Tika is a second extractor
+  behind a plain HTTP client. `reqwest` is already a dependency: no new
+  crate.
 - Server setting picks the extractor (default `basic`); a per-tenant switch,
   default off, on top of it.
 - Only what the built-in extractor cannot read goes to Tika: images (JPEG,
@@ -147,6 +148,51 @@ exists.
 - Evidence: unit and Hurl tests against a fake Tika (text, outage, retry,
   tenant switch off = nothing sent); a real Tika run with a synthetic
   scanned PDF and PNG.
+
+**Result (built 2026-12-17 on main 456dc3a, not yet merged).** Design:
+`docs/architecture/content-extraction.md`.
+
+- Settings: `OXICLOUD_CONTENT_EXTRACTOR=basic|tika` (default `basic`),
+  `OXICLOUD_TIKA_URL` (default `http://127.0.0.1:9998`, as OpenCloud),
+  `OXICLOUD_TIKA_TIMEOUT_SECS` (default 300: OpenCloud 9.3 added this
+  timeout with that default; v9.1.1 had none, and an unbounded wait is
+  not a safe default). All three are in `example.env`, the config-file
+  table and the example TOML.
+- Per-organization switch: `GET`/`PUT /api/admin/tenant/ocr`, table
+  `storage.tenant_ocr_settings` (migration
+  `20261217010000_ocr_setting_and_index_retry.sql`). Off by default in
+  multi-tenant mode; on by default on a single-tenant install, where the
+  server setting is the organization's choice.
+- Routing (`plan_for`, `document_format::ocr_candidate`): pictures and
+  legacy formats go to Tika; PDFs and office files only when the
+  built-in extractor found no text; plain text never.
+- Outage: the file is indexed by name and queued again with
+  `not_before`/`attempts` (5 s doubling to one hour, no attempt limit);
+  a 30 s circuit breaker; nothing cached. A timeout while Tika still
+  answers its health probe (`GET /version`) counts as that file's
+  failure, not an outage: otherwise one file that stalls Tika would be
+  retried forever. At most 8 Tika calls per batch. Switching on queues
+  the organization's existing files once.
+- Tika runs as a Compose service under the `ocr` profile
+  (`apache/tika:4.3.0-full`, no published port). The client speaks
+  `PUT /rmeta/text`, which Tika 3 and 4 both serve.
+- Instead of the "extractor port" planned above, the worker holds a
+  concrete Tika client and a pure routing function (`plan_for`): there
+  is one implementation of each, and the routing is what the unit tests
+  pin.
+- Kept on purpose: turning the switch off stops new sends but keeps the
+  text Tika already extracted (in the cache and the index) until the
+  file changes.
+- Checks: `cargo fmt`, `clippy -D warnings` clean; frontend
+  `npm run check` and Vitest 1,209; unit 1,821; integration 1,987
+  (including the 13 Docker-backed tests); Hurl API 176 files / 4,532
+  requests including the new `tests/api/admin_tenant_ocr.hurl`;
+  multi-tenant gate passes (21 files, 527 requests) with steps 90–94
+  against `fake-tika`: switch off sends nothing, only pictures are sent,
+  outage stores nothing and retries, recovery indexes, switching another
+  organization on backfills; 4 sends in all. `tests/ocr/real-tika.sh`
+  passes against `apache/tika:4.3.0-full` and `3.4.0.0-full` (a
+  rendered PNG and an image-only PDF become searchable).
 
 ### C — Scan before publish
 

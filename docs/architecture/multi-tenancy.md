@@ -315,6 +315,18 @@ served in multi-tenant mode; all of them go through `SearchService`.
   documents (one `delete_term` on `tenant_id`); until then a file's own
   delete removes its document.
 
+## OCR (M3 phase B)
+
+OCR through Apache Tika is a server add-on (`OXICLOUD_CONTENT_EXTRACTOR=tika`)
+with a per-tenant switch on top: `GET`/`PUT /api/admin/tenant/ocr`, any
+administrator of the tenant, stored in `storage.tenant_ocr_settings`
+under row-level security. It is off for every tenant until its
+administrators turn it on; a single-tenant install defaults to on. The
+worker reads the switch inside the tenant's scope before sending any of
+that tenant's files, and Tika's text is cached per tenant like the
+built-in extractor's. Turning it on queues the tenant's existing files
+once. Details: [Content Extraction and OCR](/architecture/content-extraction).
+
 ## Tenant administration
 
 `/api/platform/tenants` (default tenant, Owner role, admin scope):

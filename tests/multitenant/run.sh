@@ -10,8 +10,9 @@
 # that Hurl cannot express between them. Synthetic data only; everything
 # it creates is dropped or deleted on the next run.
 #
-# Needs: a built `target/debug/oxicloud` (cargo build --features dev),
-# hurl, psql, and a PostgreSQL 15+ superuser connection to create the
+# Needs: a built `target/debug/oxicloud` and `target/debug/fake-tika`
+# (cargo build --features dev --bin oxicloud --bin fake-tika), hurl, psql,
+# b3sum, and a PostgreSQL 15+ superuser connection to create the
 # roles and the database:
 #   OXI_MT_PG_ADMIN_URL   default postgres://oxicloud_test:oxicloud_test@127.0.0.1:5433/postgres
 set -euo pipefail
@@ -50,7 +51,8 @@ rm -rf "$WORK" && mkdir -p "$WORK/storage"
 
 # start_server [NAME=value …]: the server under test, with extra settings.
 SERVER_PID=
-trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+TIKA_PID=
+trap 'kill $SERVER_PID $TIKA_PID 2>/dev/null || true' EXIT
 # It finds its locales relative to the repository root.
 start_server() {
 cd "$ROOT"
@@ -419,6 +421,80 @@ for needle in 'content search outside a tenant scope' 'Content-index drain faile
   if grep -q "$needle" "$WORK/server.log"; then echo "server log: $needle"; exit 1; fi
 done
 echo "   ok: each tenant found only its own files; text cached per tenant"
+
+echo "── 90 OCR through Tika, per tenant (M3 phase B)"
+# A stand-in Tika that logs what it is sent (src/bin/fake-tika.rs);
+# tests/ocr/real-tika.sh checks the same client against real Tika.
+TIKA_BIN="$ROOT/target/debug/fake-tika"
+test -x "$TIKA_BIN" || { echo "build it: cargo build --features dev --bin fake-tika"; exit 1; }
+TIKA_PORT=${MT_TIKA_PORT:-8199}
+TIKA_LOG="$WORK/fake-tika.log"
+start_tika() {
+  FAKE_TIKA_PORT=$TIKA_PORT FAKE_TIKA_LOG="$TIKA_LOG" "$TIKA_BIN" >>"$WORK/fake-tika.out" 2>&1 &
+  TIKA_PID=$!
+  for _ in $(seq 1 50); do curl -sf -o /dev/null "http://127.0.0.1:$TIKA_PORT/version" && return; sleep 0.2; done
+  echo "fake-tika did not start"; exit 1
+}
+# wait_for SECONDS SQL EXPECTED: poll the database until the answer is EXPECTED.
+wait_for() {
+  for _ in $(seq 1 "$1"); do
+    [ "$(db_sql -c "$2")" = "$3" ] && return
+    sleep 1
+  done
+  echo "timed out waiting for: $2 = $3 (got $(db_sql -c "$2"))"; exit 1
+}
+start_tika
+kill $SERVER_PID; wait $SERVER_PID 2>/dev/null || true
+start_server OXICLOUD_CONTENT_EXTRACTOR=tika OXICLOUD_TIKA_URL="http://127.0.0.1:$TIKA_PORT" \
+  OXICLOUD_CONTENT_INDEX_FLUSH_MS=300
+hurl --test "${VARS[@]}" 90_ocr_switch.hurl
+OCR_A=$(b3sum --no-names "$HERE/fixtures/ocr-a.png")
+OCR_TWIN=$(b3sum --no-names "$HERE/fixtures/ocr-twin.png")
+OCR_LATE=$(b3sum --no-names "$HERE/fixtures/ocr-late.png")
+ocr_row() { # tenant hash -> status/extractor, or nothing
+  echo "SELECT coalesce((SELECT status || '/' || extractor FROM storage.blob_extracted_text
+                         WHERE tenant_id = '$1' AND blob_hash = '$2'), 'none')"
+}
+wait_for 60 "$(ocr_row "$TENANT_A" "$OCR_A")" 'ok/tika-1'
+wait_for 60 "$(ocr_row "$TENANT_A" "$OCR_TWIN")" 'ok/tika-1'
+wait_for 30 "SELECT count(*) FROM storage.search_index_dirty WHERE tenant_id IN ('$TENANT_A', '$TENANT_B')" 0
+# B has OCR off: its copy of the picture was never read, and never sent.
+test "$(db_sql -c "$(ocr_row "$TENANT_B" "$OCR_TWIN")")" = none
+test "$(wc -l < "$TIKA_LOG")" -eq 2
+grep -q " $OCR_A\$" "$TIKA_LOG"
+grep -q " $OCR_TWIN\$" "$TIKA_LOG"
+echo "   ok: only tenant A's two pictures were sent to Tika"
+hurl --test "${VARS[@]}" 91_ocr_found.hurl
+echo "   ok: A finds text in its pictures; B finds none of it"
+
+echo "── 92 Tika down: the scan is queued again, never recorded as text-less"
+kill $TIKA_PID; wait $TIKA_PID 2>/dev/null || true
+hurl --test "${VARS[@]}" 92_ocr_outage.hurl
+wait_for 30 "SELECT count(*) FROM storage.search_index_dirty d JOIN storage.files f ON f.id = d.file_id
+             WHERE f.tenant_id = '$TENANT_A' AND f.name = 'ocr-late.png'
+               AND d.attempts >= 1 AND d.not_before > now() - interval '1 hour'" 1
+test "$(db_sql -c "$(ocr_row "$TENANT_A" "$OCR_LATE")")" = none
+grep -q 'OCR extractor (Tika) unavailable' "$WORK/server.log"
+echo "   ok: queued for a retry, nothing recorded"
+start_tika
+wait_for 120 "$(ocr_row "$TENANT_A" "$OCR_LATE")" 'ok/tika-1'
+wait_for 30 "SELECT count(*) FROM storage.search_index_dirty WHERE tenant_id = '$TENANT_A'" 0
+hurl --test "${VARS[@]}" 93_ocr_recovered.hurl
+echo "   ok: read after Tika came back; B turned OCR on"
+
+echo "── 94 B opted in: its earlier picture is queued and read"
+wait_for 60 "$(ocr_row "$TENANT_B" "$OCR_TWIN")" 'ok/tika-1'
+db_sql -c "SELECT backfill_queued_at IS NOT NULL FROM storage.tenant_ocr_settings
+            WHERE tenant_id = '$TENANT_B'" | grep -qx t
+wait_for 30 "SELECT count(*) FROM storage.search_index_dirty WHERE tenant_id = '$TENANT_B'" 0
+hurl --test "${VARS[@]}" 94_ocr_backfill.hurl
+# Four sends in all: A's two, A's late one (once Tika was back), B's one.
+test "$(wc -l < "$TIKA_LOG")" -eq 4
+for needle in 'Content-index drain failed' 'OCR backfill failed' \
+              'OCR backfill: listing tenants failed'; do
+  if grep -q "$needle" "$WORK/server.log"; then echo "server log: $needle"; exit 1; fi
+done
+echo "   ok: backfill read B's picture; Tika saw 4 files in all"
 
 echo "── server log: no panics, no blob access without a tenant"
 # (`! grep` would never fail the script: `set -e` ignores a negated command.)

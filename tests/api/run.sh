@@ -600,6 +600,9 @@ HURL_FILES=( \
   # M2 phase B. Sets a quota on the default tenant and lifts it again;
   # 1 PiB, so nothing is pruned or refused meanwhile.
   "$API_DIR/tenant_quota.hurl" \
+  # M3 phase B. Own user (removed at the end); leaves the default
+  # tenant's OCR switch on, its single-tenant default.
+  "$API_DIR/admin_tenant_ocr.hurl" \
   "$API_DIR/batch_folder_copy.hurl" \
   # derived_blob_copy and dedup_blob_cleanup share the dedup-test.jpg
   # fixture, whose hash governs their absolute `ref_count` assertions.

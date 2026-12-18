@@ -26,6 +26,7 @@ pub mod link_policy_handler;
 pub mod magic_link_handler;
 pub mod music_handler;
 pub mod notifications_handler;
+pub mod ocr_setting_handler;
 pub mod opaque_auth_handler;
 pub mod owner_departure_handler;
 pub mod people_handler;
